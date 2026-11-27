@@ -8,6 +8,13 @@ No curated channel databases, no fuzzy matching, no network access: streams are
 pooled by a normalized name or a shared `tvg-id`, and each pool becomes exactly
 one channel at a predictable number.
 
+By default, streams with different normalized names but the same valid
+`tvg-id` are also merged. Enable **Group streams exclusively by normalized
+name** to ignore TVG-IDs for grouping; this is useful when providers reuse
+generic, shared or incorrect IDs. Streams from different providers and quality
+levels still group when their normalized names match. Empty IDs and the
+`null`/`undefined` placeholders are already ignored by the default algorithm.
+
 Groups of one-off events (`20:30 Bundesliga: Bayern - Dortmund 27/10`) get their own
 rules: each event becomes a channel ordered by start time and is removed once
 it is over. See [Event rules](#event-rules).
@@ -27,9 +34,11 @@ For each configured group, on every run:
    removed, lower-cased, punctuation and whitespace stripped.
    `DE: Pro 7 FHD`, `Pro7 DE (2)` and `pro7 hd` all become `pro7`. See
    [Country codes](#country-codes) for what counts as a code.
-   Names whose streams share a `tvg-id` are merged into one key, so
-   `ZDF DE` and `ZDF Deutschland` with the same `tvg-id` become one channel.
-   A blank `tvg-id`, `null` or `undefined` is ignored.
+   By default, names whose streams share a valid `tvg-id` are merged into one
+   key, so `ZDF DE` and `ZDF Deutschland` with the same `tvg-id` become one
+   channel. A blank `tvg-id`, `null` or `undefined` is already ignored. Enable
+   **Group streams exclusively by normalized name** to disable ID-based merging;
+   equal normalized names still group across providers and qualities.
 3. **Creates one channel per key**, numbered upward from the rule's start
    number in provider playlist order. The display name is the cleaned original
    (`Pro 7`), picked as the most frequent variant among the pooled streams.
@@ -268,6 +277,7 @@ A group that exists but currently matches no streams is skipped with a warning.
 | Run automatically after each M3U refresh | off | Runs the mapper after every successful M3U refresh |
 | Rules | empty | The mapping rules described above |
 | Strip tokens | empty | Additional `;`-separated tokens removed before grouping |
+| Group streams exclusively by normalized name | false | Ignore TVG-IDs when grouping. The default mode also merges different names that share a valid ID; blank/null IDs are ignored in both modes |
 | Preferred max quality | Unlimited | Streams marked above this are left out of channels, unless they are all a channel has. Unmarked streams are never dropped. Applies to events too |
 | Orphan grace period (days) | 7 | Days a mapped channel must stay gone from the provider before deletion; 0 deletes immediately. Events are deleted at once, regardless |
 | Event rules | empty | Rules for event groups, same syntax |

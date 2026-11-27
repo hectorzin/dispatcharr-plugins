@@ -84,11 +84,18 @@ _QUALITY_RES = [
 
 def build_channel_entries(streams, config):
     """Group a pool's streams into Entries by normalized name, merging names
-    that share a tvg-id, in provider order of first appearance."""
+    that share a tvg-id unless name-only grouping is enabled, in provider
+    order of first appearance."""
     named = [(stream, clean_display_name(stream.name, config.token_re)) for stream in streams]
-    group_of = merge_keys_by_tvg_id(
-        (normalize_key(cleaned), stream.tvg_id) for stream, cleaned in named
-    )
+    if config.group_by_normalized_name:
+        group_of = {
+            normalize_key(cleaned): normalize_key(cleaned)
+            for _stream, cleaned in named
+        }
+    else:
+        group_of = merge_keys_by_tvg_id(
+            (normalize_key(cleaned), stream.tvg_id) for stream, cleaned in named
+        )
     order = []
     members = {}
     variants = {}

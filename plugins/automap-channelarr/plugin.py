@@ -379,6 +379,18 @@ class Plugin:
             "placeholder": "# Sports; Sport HD = 100\n# News = 200\n# ProviderX/Kids = 300",
         },
         {
+            "id": "group_by_normalized_name",
+            "label": "Group streams exclusively by normalized name",
+            "type": "boolean",
+            "default": False,
+            "help_text": (
+                "Enable this option if your IPTV providers use shared, generic or "
+                "inconsistent TVG-IDs. Streams will be grouped exclusively by "
+                "normalized name, avoiding accidental channel merges caused by "
+                "incorrect TVG-IDs."
+            ),
+        },
+        {
             "id": "extra_tokens",
             "label": "Strip tokens",
             "type": "string",

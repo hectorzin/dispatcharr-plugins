@@ -61,6 +61,9 @@ class Config:
     lead_hours: float
     stale_hours: float
     template: str
+    # Keep this last and defaulted so older direct/positional Config
+    # construction remains source-compatible.
+    group_by_normalized_name: bool = False
 
 
 def load_config(settings, account_names):
@@ -113,6 +116,7 @@ def load_config(settings, account_names):
     config = Config(
         rules=rules,
         event_rules=event_rules,
+        group_by_normalized_name=bool(settings.get("group_by_normalized_name", False)),
         token_re=build_token_re(build_strip_tokens(extra_tokens)),
         event_token_re=build_token_re(
             build_strip_tokens(event_tokens if (event_tokens or "").strip() else extra_tokens)

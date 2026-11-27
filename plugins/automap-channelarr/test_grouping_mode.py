@@ -1,0 +1,449 @@
+"""Deterministic regression tests for regular-channel grouping modes."""
+
+from __future__ import annotations
+
+import ast
+import sys
+import types
+import unittest
+from dataclasses import fields
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+# The plugin directory contains a hyphen, so expose it under a valid package
+# name for tests without changing the plugin's import layout.
+_PLUGIN_DIR = Path(__file__).parent
+_package = types.ModuleType("automap_channelarr")
+_package.__path__ = [str(_PLUGIN_DIR)]
+sys.modules.setdefault("automap_channelarr", _package)
+
+from automap_channelarr.config import load_config  # noqa: E402
+from automap_channelarr.names import StreamInfo, build_channel_entries  # noqa: E402
+from automap_channelarr.planner import (  # noqa: E402
+    ChannelInfo,
+    CreateChannel,
+    DeleteChannel,
+    Snapshot,
+    UpdateChannel,
+    plan,
+)
+from automap_channelarr.state import MappingState  # noqa: E402
+
+
+def make_config(name_only_marker=..., **overrides):
+    settings = {"rules": "Source = 100", **overrides}
+    if name_only_marker is not ...:
+        settings["group_by_normalized_name"] = name_only_marker
+    config, errors, _warnings = load_config(settings, set())
+    if errors:
+        raise AssertionError(errors)
+    return config
+
+
+def stream(identifier, name, tvg_id=None, account=1):
+    return StreamInfo(identifier, name, tvg_id, account)
+
+
+def literal_string(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return literal_string(node.left) + literal_string(node.right)
+    raise AssertionError(f"Expected a literal string expression, got {ast.dump(node)}")
+
+
+def grouped(streams, name_only_marker=...):
+    return build_channel_entries(streams, make_config(name_only_marker))
+
+
+class GroupingModeTests(unittest.TestCase):
+    def test_legacy_config_without_option_defaults_to_original_mode(self):
+        self.assertFalse(make_config().group_by_normalized_name)
+
+    def test_legacy_positional_config_construction_remains_compatible(self):
+        config = make_config()
+        legacy_values = [
+            getattr(config, item.name)
+            for item in fields(config)
+            if item.name != "group_by_normalized_name"
+        ]
+        legacy_config = type(config)(*legacy_values)
+        self.assertFalse(legacy_config.group_by_normalized_name)
+
+    def test_dispatcharr_checkbox_field_uses_boolean_default_false(self):
+        module = ast.parse((_PLUGIN_DIR / "plugin.py").read_text(encoding="utf-8"))
+        plugin_class = next(
+            node for node in module.body
+            if isinstance(node, ast.ClassDef) and node.name == "Plugin"
+        )
+        fields_node = next(
+            node.value for node in plugin_class.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "fields" for target in node.targets)
+        )
+        field_node = next(
+            item for item in fields_node.elts
+            if isinstance(item, ast.Dict)
+            and any(
+                isinstance(key, ast.Constant) and key.value == "id"
+                and isinstance(value, ast.Constant) and value.value == "group_by_normalized_name"
+                for key, value in zip(item.keys, item.values)
+            )
+        )
+        field = {
+            key.value: ast.literal_eval(value)
+            for key, value in zip(field_node.keys, field_node.values)
+            if isinstance(key, ast.Constant)
+            and key.value in {"label", "type", "default"}
+        }
+        help_text = next(
+            literal_string(value)
+            for key, value in zip(field_node.keys, field_node.values)
+            if isinstance(key, ast.Constant) and key.value == "help_text"
+        )
+        self.assertEqual(field["label"], "Group streams exclusively by normalized name")
+        self.assertEqual(field["type"], "boolean")
+        self.assertIs(field["default"], False)
+        self.assertEqual(
+            help_text,
+            "Enable this option if your IPTV providers use shared, generic or "
+            "inconsistent TVG-IDs. Streams will be grouped exclusively by "
+            "normalized name, avoiding accidental channel merges caused by "
+            "incorrect TVG-IDs.",
+        )
+
+    def test_original_mode_merges_different_names_with_shared_tvg_id(self):
+        entries = grouped([stream(1, "Alpha HD", "shared"), stream(2, "Beta FHD", "shared")])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "alpha")
+        self.assertEqual([item.id for item in entries[0].streams], [2, 1])
+
+    def test_original_mode_merges_same_name_with_different_tvg_ids(self):
+        entries = grouped([stream(1, "Channel HD", "one"), stream(2, "Channel FHD", "two")])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "channel")
+
+    def test_original_mode_ignores_null_and_empty_ids_but_groups_equal_names(self):
+        entries = grouped([
+            stream(1, "Channel HD", None),
+            stream(2, "Channel FHD", ""),
+            stream(3, "Other", "null"),
+            stream(4, "Elsewhere", "undefined"),
+        ])
+        self.assertEqual([entry.key for entry in entries], ["channel", "other", "elsewhere"])
+        self.assertEqual([item.id for item in entries[0].streams], [2, 1])
+
+    def test_original_mode_preserves_transitive_tvg_id_merging(self):
+        entries = grouped([
+            stream(1, "Alpha", "x"),
+            stream(2, "Beta", "x"),
+            stream(3, "Beta", "y"),
+            stream(4, "Gamma", "y"),
+        ])
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "alpha")
+
+    def test_name_only_mode_merges_equal_names_despite_different_ids(self):
+        entries = grouped([
+            stream(1, "Channel HD", "one"),
+            stream(2, "Channel FHD", "two"),
+        ], True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "channel")
+
+    def test_name_only_mode_keeps_different_names_with_same_id_separate(self):
+        entries = grouped([stream(1, "Alpha HD", "shared"), stream(2, "Beta FHD", "shared")], True)
+        self.assertEqual([entry.key for entry in entries], ["alpha", "beta"])
+
+    def test_name_only_mode_ignores_ids_and_does_not_merge_transitively(self):
+        entries = grouped([
+            stream(1, "Alpha", "x"),
+            stream(2, "Beta", "x"),
+            stream(3, "Beta", "y"),
+            stream(4, "Gamma", "y"),
+            stream(5, "Alpha FHD", None),
+            stream(6, "Alpha UHD", ""),
+        ], True)
+        self.assertEqual([entry.key for entry in entries], ["alpha", "beta", "gamma"])
+        self.assertEqual([item.id for item in entries[0].streams], [6, 5, 1])
+
+    def test_failover_quality_order_is_identical_in_both_modes(self):
+        variants = [
+            stream(1, "Channel HD", "id-a", account=2),
+            stream(2, "Channel FHD", "id-b", account=1),
+            stream(3, "Channel UHD", "id-c", account=3),
+        ]
+        for option in (..., True):
+            with self.subTest(name_only=option):
+                entries = grouped(variants, option)
+                self.assertEqual(len(entries), 1)
+                self.assertEqual([item.id for item in entries[0].streams], [3, 2, 1])
+
+    def test_failover_ties_use_account_then_stream_id_in_both_modes(self):
+        variants = [
+            stream(9, "Channel FHD", "same", account=2),
+            stream(5, "Channel 1080p", "other", account=1),
+            stream(3, "Channel 1080i", "third", account=1),
+        ]
+        for option in (..., True):
+            with self.subTest(name_only=option):
+                entries = grouped(variants, option)
+                self.assertEqual([item.id for item in entries[0].streams], [3, 5, 9])
+
+    def test_epg_primary_stream_selection_is_unchanged_between_modes(self):
+        streams = [
+            stream(1, "Channel HD", "lower-priority-id", account=1),
+            stream(2, "Channel UHD", "preferred-id", account=2),
+        ]
+        snapshot = Snapshot(
+            streams={(None, "Source"): tuple(streams)},
+            group_ids={"Source": 10},
+            epg_ids={"lower-priority-id": 20, "preferred-id": 30},
+        )
+        for option in (..., True):
+            with self.subTest(name_only=option):
+                result = plan(make_config(option), snapshot, MappingState(), datetime.now(timezone.utc))
+                created = next(action for action in result.actions if isinstance(action, CreateChannel))
+                self.assertEqual(created.stream_ids, (2, 1))
+                self.assertEqual(created.tvg_id, "preferred-id")
+                self.assertEqual(created.epg_id, 30)
+
+    def test_planner_group_count_changes_only_with_grouping_mode(self):
+        snapshot = Snapshot(
+            streams={(None, "Source"): (
+                stream(1, "Alpha HD", "shared"),
+                stream(2, "Beta FHD", "shared"),
+            )},
+            group_ids={"Source": 10},
+            epg_ids={"shared": 50},
+        )
+        legacy = plan(make_config(), snapshot, MappingState(), datetime.now(timezone.utc))
+        name_only = plan(make_config(True), snapshot, MappingState(), datetime.now(timezone.utc))
+        legacy_creates = [a for a in legacy.actions if isinstance(a, CreateChannel)]
+        name_only_creates = [a for a in name_only.actions if isinstance(a, CreateChannel)]
+        self.assertEqual(len(legacy_creates), 1)
+        self.assertEqual(len(name_only_creates), 2)
+        self.assertEqual({a.tvg_id for a in name_only_creates}, {"shared"})
+        self.assertEqual({a.epg_id for a in name_only_creates}, {50})
+
+    def test_existing_uuid_number_and_failover_links_remain_stable(self):
+        for option in (False, True):
+            with self.subTest(name_only=option):
+                config = make_config(option)
+                streams = (stream(1, "Channel HD"), stream(2, "Channel FHD"))
+                initial = Snapshot(
+                    streams={(None, "Source"): streams},
+                    group_ids={"Source": 10},
+                )
+                first = plan(config, initial, MappingState(), datetime.now(timezone.utc))
+                created = next(action for action in first.actions if isinstance(action, CreateChannel))
+                self.assertEqual(created.number, 100)
+                key = created.key
+                state = first.state.remember(created.pool_id, key, "stable-uuid")
+
+                existing = Snapshot(
+                    streams={(None, "Source"): streams},
+                    group_ids={"Source": 10},
+                    channels={5: ChannelInfo(5, "stable-uuid", created.name, created.number, 10)},
+                    links={5: created.stream_ids},
+                )
+                rerun = plan(config, existing, state, datetime.now(timezone.utc))
+                self.assertFalse(any(isinstance(action, (CreateChannel, DeleteChannel)) for action in rerun.actions))
+                self.assertFalse(any(isinstance(action, UpdateChannel) for action in rerun.actions))
+                self.assertEqual(rerun.state.uuid_for(created.pool_id, key), "stable-uuid")
+
+    def test_existing_epg_assignment_is_preserved_when_no_replacement_matches(self):
+        config = make_config()
+        streams = (stream(1, "Channel HD", "unmapped-id"),)
+        snapshot = Snapshot(
+            streams={(None, "Source"): streams},
+            group_ids={"Source": 10},
+            channels={5: ChannelInfo(
+                5, "stable-uuid", "Channel", 100, 10,
+                tvg_id="previous-id", epg_data_id=777,
+            )},
+            links={5: (1,)},
+            epg_ids={},
+        )
+        result = plan(config, snapshot, MappingState(), datetime.now(timezone.utc))
+        self.assertFalse(any(
+            isinstance(action, UpdateChannel) and "epg_data" in action.fields
+            for action in result.actions
+        ))
+
+    def test_consecutive_sync_adds_stream_without_changing_channel_identity(self):
+        config = make_config()
+        original = stream(1, "Channel HD", "guide-id")
+        first = plan(
+            config,
+            Snapshot(streams={(None, "Source"): (original,)}, group_ids={"Source": 10}),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        created = next(action for action in first.actions if isinstance(action, CreateChannel))
+        state = first.state.remember(created.pool_id, created.key, "retained-uuid")
+
+        new_primary = stream(2, "Channel UHD", "guide-id")
+        updated = plan(
+            config,
+            Snapshot(
+                streams={(None, "Source"): (original, new_primary)},
+                group_ids={"Source": 10},
+                channels={8: ChannelInfo(
+                    8, "retained-uuid", created.name, created.number, 10,
+                    tvg_id="guide-id", epg_data_id=90,
+                )},
+                links={8: (1,)},
+                epg_ids={"guide-id": 90},
+            ),
+            state,
+            datetime.now(timezone.utc),
+        )
+        actions = [action for action in updated.actions if isinstance(action, UpdateChannel)]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].channel_id, 8)
+        self.assertEqual(actions[0].number, 100)
+        self.assertEqual(actions[0].stream_ids, (2, 1))
+        self.assertEqual(actions[0].fields, {})
+        self.assertFalse(any(isinstance(action, (CreateChannel, DeleteChannel)) for action in updated.actions))
+        self.assertEqual(updated.state.uuid_for(created.pool_id, created.key), "retained-uuid")
+
+    def test_transition_from_original_merge_to_name_only_preserves_alpha_and_creates_beta(self):
+        now = datetime(2026, 11, 27, tzinfo=timezone.utc)
+        streams = (
+            stream(1, "Alpha HD", "shared"),
+            stream(2, "Beta HD", "shared"),
+            stream(3, "Alpha FHD", "shared"),
+        )
+        snapshot = Snapshot(
+            streams={(None, "Source"): streams},
+            group_ids={"Source": 10},
+        )
+
+        original_plan = plan(make_config(), snapshot, MappingState(), now)
+        original_channel = next(
+            action for action in original_plan.actions
+            if isinstance(action, CreateChannel)
+        )
+        self.assertEqual(original_channel.key, "alpha")
+        self.assertEqual(original_channel.stream_ids, (3, 1, 2))
+        state = original_plan.state.remember(
+            original_channel.pool_id, original_channel.key, "alpha-uuid"
+        )
+
+        transition_snapshot = Snapshot(
+            streams={(None, "Source"): streams},
+            group_ids={"Source": 10},
+            channels={41: ChannelInfo(
+                41, "alpha-uuid", "Alpha", original_channel.number, 10,
+                tvg_id="shared",
+            )},
+            links={41: original_channel.stream_ids},
+        )
+        split_plan = plan(make_config(True), transition_snapshot, state, now)
+        updates = [a for a in split_plan.actions if isinstance(a, UpdateChannel)]
+        creates = [a for a in split_plan.actions if isinstance(a, CreateChannel)]
+        deletes = [a for a in split_plan.actions if isinstance(a, DeleteChannel)]
+
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0].channel_id, 41)
+        self.assertEqual(updates[0].number, original_channel.number)
+        self.assertEqual(updates[0].stream_ids, (3, 1))
+        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates[0].name, "Beta")
+        self.assertEqual(creates[0].stream_ids, (2,))
+        self.assertEqual(creates[0].number, original_channel.number + 1)
+        self.assertEqual(deletes, [])
+        self.assertEqual(split_plan.state.uuid_for(original_channel.pool_id, "alpha"), "alpha-uuid")
+
+    def test_transition_from_name_only_to_original_merge_respects_orphan_grace(self):
+        now = datetime(2026, 11, 27, tzinfo=timezone.utc)
+        name_only_config = make_config(True, orphan_grace_days=7)
+        streams = (
+            stream(1, "Alpha HD", "shared"),
+            stream(2, "Beta HD", "shared"),
+            stream(3, "Alpha FHD", "shared"),
+        )
+        initial = plan(
+            name_only_config,
+            Snapshot(streams={(None, "Source"): streams}, group_ids={"Source": 10}),
+            MappingState(),
+            now,
+        )
+        created = [a for a in initial.actions if isinstance(a, CreateChannel)]
+        self.assertEqual([a.key for a in created], ["alpha", "beta"])
+        self.assertEqual([a.number for a in created], [100, 101])
+
+        state = initial.state
+        channels = {}
+        links = {}
+        channel_id_by_key = {}
+        for channel_id, action in enumerate(created, start=41):
+            uuid = f"{action.key}-uuid"
+            channel_id_by_key[action.key] = channel_id
+            channels[channel_id] = ChannelInfo(
+                channel_id, uuid, action.name, action.number, 10,
+                tvg_id=action.tvg_id, epg_data_id=action.epg_id,
+            )
+            links[channel_id] = action.stream_ids
+            state = state.remember(action.pool_id, action.key, uuid)
+
+        merged_snapshot = Snapshot(
+            streams={(None, "Source"): streams},
+            group_ids={"Source": 10},
+            channels=channels,
+            links=links,
+        )
+        original_config = make_config(orphan_grace_days=7)
+        merged = plan(original_config, merged_snapshot, state, now)
+        updates = [a for a in merged.actions if isinstance(a, UpdateChannel)]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0].channel_id, channel_id_by_key["alpha"])
+        self.assertEqual(updates[0].number, 100)
+        self.assertEqual(updates[0].stream_ids, (3, 1, 2))
+        self.assertFalse(any(isinstance(a, (CreateChannel, DeleteChannel)) for a in merged.actions))
+        self.assertEqual(merged.state.uuid_for("/Source", "alpha"), "alpha-uuid")
+        self.assertEqual(merged.state.uuid_for("/Source", "beta"), "beta-uuid")
+        self.assertIsNotNone(merged.state.pools["/Source"]["beta"][1])
+
+        # Model the applied stream-link update: the merged Alpha channel owns all
+        # streams, while the orphan Beta channel remains present but unlinked.
+        post_merge_snapshot = Snapshot(
+            streams={(None, "Source"): streams},
+            group_ids={"Source": 10},
+            channels=channels,
+            links={channel_id_by_key["alpha"]: (3, 1, 2), channel_id_by_key["beta"]: ()},
+        )
+        before_grace = plan(
+            original_config, post_merge_snapshot, merged.state, now + timedelta(days=6)
+        )
+        self.assertFalse(any(isinstance(a, DeleteChannel) for a in before_grace.actions))
+        self.assertEqual(before_grace.state.uuid_for("/Source", "beta"), "beta-uuid")
+
+        # Switching back before expiry lets the remembered Beta UUID reclaim
+        # the now-unlinked channel and clears its orphan timer.
+        switched_back = plan(
+            name_only_config, post_merge_snapshot, before_grace.state,
+            now + timedelta(days=6),
+        )
+        restored_beta = next(
+            action for action in switched_back.actions
+            if isinstance(action, UpdateChannel) and action.channel_id == channel_id_by_key["beta"]
+        )
+        self.assertEqual(restored_beta.stream_ids, (2,))
+        self.assertFalse(any(isinstance(a, (CreateChannel, DeleteChannel)) for a in switched_back.actions))
+        self.assertEqual(switched_back.state.uuid_for("/Source", "beta"), "beta-uuid")
+        self.assertIsNone(switched_back.state.pools["/Source"]["beta"][1])
+
+        grace_elapsed = plan(
+            original_config, post_merge_snapshot, before_grace.state,
+            now + timedelta(days=7),
+        )
+        deleted = [a for a in grace_elapsed.actions if isinstance(a, DeleteChannel)]
+        self.assertEqual(len(deleted), 1)
+        self.assertEqual(deleted[0].channel_id, channel_id_by_key["beta"])
+
+
+if __name__ == "__main__":
+    unittest.main()
