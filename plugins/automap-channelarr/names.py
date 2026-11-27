@@ -80,14 +80,22 @@ _QUALITY_RES = [
     (re.compile(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", re.IGNORECASE), rank)
     for token, rank in QUALITY_RANKS.items()
 ]
+_NAME_ONLY_MARKERS = (*QUALITY_RANKS, *EXTRA_STRIP, "fullhd", "hd+")
 _NAME_ONLY_TRAILING_MARKER_RE = re.compile(
     r"(?:[\s._:/-]*)(?:"
     + "|".join(
         re.escape(token)
-        for token in sorted((*QUALITY_RANKS, *EXTRA_STRIP), key=len, reverse=True)
+        for token in sorted(_NAME_ONLY_MARKERS, key=len, reverse=True)
     )
     + r")\s*$",
     re.IGNORECASE,
+)
+_NAME_ONLY_TRAILING_FULL_RE = re.compile(r"[\s._:/-]+FULL\s*$", re.IGNORECASE)
+_NAME_ONLY_TRAILING_NUMBER_RE = re.compile(
+    r"^(?P<base>.*?)(?P<separator>[\s._:/-]+)(?P<number>\d+)$"
+)
+_NAME_ONLY_HD_PLUS_RE = re.compile(
+    r"HD\+(?=(?:[\s._:/-]+\d+)?\s*$)", re.IGNORECASE
 )
 
 
@@ -97,10 +105,11 @@ def build_channel_entries(streams, config):
     order of first appearance."""
     named = [(stream, clean_display_name(stream.name, config.token_re)) for stream in streams]
     if config.group_by_normalized_name:
-        group_of = {
-            normalize_name_only_key(cleaned): normalize_name_only_key(cleaned)
-            for _stream, cleaned in named
-        }
+        grouping_keys = [
+            _normalize_name_only_stream_key(stream, cleaned, config.token_re)
+            for stream, cleaned in named
+        ]
+        group_of = {key: key for key in grouping_keys}
     else:
         group_of = merge_keys_by_tvg_id(
             (normalize_key(cleaned), stream.tvg_id) for stream, cleaned in named
@@ -109,9 +118,9 @@ def build_channel_entries(streams, config):
     members = {}
     variants = {}
     name_keys = {}
-    for stream, cleaned in named:
+    for index, (stream, cleaned) in enumerate(named):
         name_key = (
-            normalize_name_only_key(cleaned)
+            grouping_keys[index]
             if config.group_by_normalized_name
             else normalize_key(cleaned)
         )
@@ -199,25 +208,47 @@ def normalize_name_only_key(cleaned_name):
     """Normalize a grouping name and strip attached technical suffixes.
 
     This deliberately applies only to the opt-in name-only grouping path.
-    Markers are removed only at the end of the name, so channel numbers and
-    marker-like text inside a name remain part of the key. The display name is
-    never changed by this helper.
+    Markers are removed only from terminal suffixes, including before a
+    separated numeric channel label, which is retained. Marker-like text inside
+    a name remains part of the key. The display name is never changed here.
     """
-    candidate = cleaned_name
+    candidate = _strip_name_only_trailing_markers(cleaned_name)
+
+    # A resolution marker can precede a separated numeric channel label.
+    # Strip markers from the prefix while retaining the complete number.
+    number = _NAME_ONLY_TRAILING_NUMBER_RE.match(candidate)
+    if number:
+        prefix = number.group("base")
+        normalized_prefix = _strip_name_only_trailing_markers(prefix)
+        if normalized_prefix != prefix:
+            candidate = normalized_prefix + number.group("number")
+
+    return normalize_key(candidate or cleaned_name)
+
+
+def _strip_name_only_trailing_markers(value):
+    candidate = value
     while True:
         match = _NAME_ONLY_TRAILING_MARKER_RE.search(candidate)
         if match is None:
+            match = _NAME_ONLY_TRAILING_FULL_RE.search(candidate)
+        if match is None:
             break
         base = candidate[:match.start()].rstrip(_EDGE_TRIM)
-        # FULLHD is one word; removing just its final HD would rewrite FULL
-        # into an apparent channel base even though FULL is not a marker.
-        if base.upper().endswith("FULL"):
+        if base == candidate or not base:
             break
-        without_marker = base
-        if without_marker == candidate or not without_marker:
-            break
-        candidate = without_marker
-    return normalize_key(candidate)
+        candidate = base
+    return candidate
+
+
+def _normalize_name_only_stream_key(stream, cleaned_name, token_re):
+    """Handle HD+ before the legacy cleaner can consume only its HD part."""
+    raw_without_hd_plus = _NAME_ONLY_HD_PLUS_RE.sub("", stream.name)
+    if raw_without_hd_plus != stream.name:
+        cleaned_without_marker = clean_display_name(raw_without_hd_plus, token_re)
+        if cleaned_without_marker:
+            cleaned_name = cleaned_without_marker
+    return normalize_name_only_key(cleaned_name)
 
 
 def valid_tvg_id(tvg_id):

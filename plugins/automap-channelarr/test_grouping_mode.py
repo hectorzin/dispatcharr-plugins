@@ -244,6 +244,82 @@ class GroupingModeTests(unittest.TestCase):
         ], True)
         self.assertEqual([entry.key for entry in entries], ["full", "fullhd"])
 
+    def test_name_only_mode_recognizes_hd_plus_as_one_marker(self):
+        entries = grouped([
+            stream(1, "M+ LaLigaTV", "base"),
+            stream(2, "M+ LaLigaTVHD+", "hd-plus"),
+        ], True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "mlaligatv")
+
+        # The grouping-only cleanup must not change the existing display name.
+        display_name = grouped([stream(3, "M+ LaLigaTVHD+")], True)[0].name
+        legacy_display_name = grouped([stream(4, "M+ LaLigaTVHD+")], False)[0].name
+        self.assertEqual(display_name, legacy_display_name)
+
+    def test_name_only_mode_strips_full_and_fullhd_without_losing_channel_number(self):
+        entries = grouped([
+            stream(1, "M+ LaLigaTV"),
+            stream(2, "M+ LaLigaTV FULL"),
+            stream(3, "M+ LaLigaTV FULLHD"),
+            stream(4, "M+ LaLigaTV 2"),
+            stream(5, "M+ LaLigaTV 2 FULL"),
+            stream(6, "M+ LaLigaTV 3"),
+        ], True)
+        self.assertEqual([entry.key for entry in entries], ["mlaligatv", "mlaligatv2", "mlaligatv3"])
+        self.assertEqual([item.id for item in entries[0].streams], [1, 2, 3])
+        self.assertEqual([item.id for item in entries[1].streams], [4, 5])
+
+    def test_name_only_mode_strips_marker_before_separated_channel_number(self):
+        entries = grouped([
+            stream(1, "LaLigaTV"),
+            stream(2, "LaLigaTV 235"),
+            stream(3, "LaLigaTVHD 235"),
+            stream(4, "LaLigaTV235"),
+            stream(5, "LaLigaTVHD235"),
+            stream(6, "LaLigaTVHD+ 235"),
+            stream(7, "LaLigaTVFULLHD 235"),
+            stream(8, "LaLigaTVHDHEVC50FPS 235"),
+        ], True)
+        self.assertEqual(
+            [entry.key for entry in entries],
+            ["laligatv", "laligatv235", "laligatvhd235"],
+        )
+        self.assertEqual([item.id for item in entries[1].streams], [2, 3, 4, 6, 7, 8])
+
+    def test_name_only_mode_keeps_marker_like_real_text(self):
+        entries = grouped([
+            stream(1, "M+ LaLigaTV"),
+            stream(2, "M+ LaLigaTV FULLNESS"),
+            stream(3, "M+ LaLigaTVHDPLUS"),
+            stream(4, "M+ LaLigaTV FULL Channel"),
+            stream(5, "ChannelFULL"),
+            stream(6, "ChannelFULLHDBrand"),
+        ], True)
+        self.assertEqual(
+            [entry.key for entry in entries],
+            ["mlaligatv", "mlaligatvfullness", "mlaligatvhdplus",
+             "mlaligatvfullchannel", "channelfull", "channelfullhdbrand"],
+        )
+
+    def test_original_mode_keeps_its_existing_marker_and_number_behavior(self):
+        entries = grouped([
+            stream(1, "M+ LaLigaTV", "base"),
+            stream(2, "M+ LaLigaTVHD+", "hd-plus"),
+            stream(3, "M+ LaLigaTV FULL", "full"),
+            stream(4, "M+ LaLigaTV FULLHD", "fullhd"),
+            stream(5, "M+ LaLigaTV 2", "two"),
+            stream(6, "M+ LaLigaTV 2 FULL", "two-full"),
+            stream(7, "LaLigaTV 235", "number"),
+            stream(8, "LaLigaTVHD 235", "number-hd"),
+        ], False)
+        self.assertEqual(
+            [entry.key for entry in entries],
+            ["mlaligatv", "mlaligatvhd", "mlaligatvfull", "mlaligatvfullhd",
+             "mlaligatv2", "mlaligatv2full", "laligatv235", "laligatvhd235"],
+        )
+        self.assertEqual([item.id for item in entries[0].streams], [1])
+
     def test_original_mode_retains_original_cleaning_and_tvg_id_grouping(self):
         entries = grouped([
             stream(1, "LaLigaTV", "base"),
@@ -277,7 +353,7 @@ class GroupingModeTests(unittest.TestCase):
         self.assertEqual(
             [entry.key for entry in entries],
             ["laligatv", "laligatv235", "hdminews", "channelhdb",
-             "channelhd2", "channelhdplus", "channelfull", "channelfullhd"],
+             "channelhd2", "channelhdplus", "channelfull", "channel"],
         )
         self.assertEqual(entries[1].name, "LaLigaTV235")
         attached = grouped([stream(20, "M+ LaLigaTVHD")], True)
