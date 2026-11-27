@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 
-from .config import QUALITY_RANKS, UNMARKED_RANK
+from .config import EXTRA_STRIP, QUALITY_RANKS, UNMARKED_RANK
 
 
 @dataclass(frozen=True)
@@ -80,6 +80,15 @@ _QUALITY_RES = [
     (re.compile(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", re.IGNORECASE), rank)
     for token, rank in QUALITY_RANKS.items()
 ]
+_NAME_ONLY_TRAILING_MARKER_RE = re.compile(
+    r"(?:[\s._:/-]*)(?:"
+    + "|".join(
+        re.escape(token)
+        for token in sorted((*QUALITY_RANKS, *EXTRA_STRIP), key=len, reverse=True)
+    )
+    + r")\s*$",
+    re.IGNORECASE,
+)
 
 
 def build_channel_entries(streams, config):
@@ -89,7 +98,7 @@ def build_channel_entries(streams, config):
     named = [(stream, clean_display_name(stream.name, config.token_re)) for stream in streams]
     if config.group_by_normalized_name:
         group_of = {
-            normalize_key(cleaned): normalize_key(cleaned)
+            normalize_name_only_key(cleaned): normalize_name_only_key(cleaned)
             for _stream, cleaned in named
         }
     else:
@@ -101,7 +110,11 @@ def build_channel_entries(streams, config):
     variants = {}
     name_keys = {}
     for stream, cleaned in named:
-        name_key = normalize_key(cleaned)
+        name_key = (
+            normalize_name_only_key(cleaned)
+            if config.group_by_normalized_name
+            else normalize_key(cleaned)
+        )
         key = group_of[name_key]
         if key not in members:
             order.append(key)
@@ -180,6 +193,31 @@ def normalize_key(cleaned_name):
     """Grouping key: lower-cased, all non-alphanumerics removed (unicode-aware)."""
     key = "".join(ch for ch in cleaned_name.lower() if ch.isalnum())
     return key if key else cleaned_name.lower().strip()
+
+
+def normalize_name_only_key(cleaned_name):
+    """Normalize a grouping name and strip attached technical suffixes.
+
+    This deliberately applies only to the opt-in name-only grouping path.
+    Markers are removed only at the end of the name, so channel numbers and
+    marker-like text inside a name remain part of the key. The display name is
+    never changed by this helper.
+    """
+    candidate = cleaned_name
+    while True:
+        match = _NAME_ONLY_TRAILING_MARKER_RE.search(candidate)
+        if match is None:
+            break
+        base = candidate[:match.start()].rstrip(_EDGE_TRIM)
+        # FULLHD is one word; removing just its final HD would rewrite FULL
+        # into an apparent channel base even though FULL is not a marker.
+        if base.upper().endswith("FULL"):
+            break
+        without_marker = base
+        if without_marker == candidate or not without_marker:
+            break
+        candidate = without_marker
+    return normalize_key(candidate)
 
 
 def valid_tvg_id(tvg_id):

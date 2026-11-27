@@ -168,6 +168,137 @@ class GroupingModeTests(unittest.TestCase):
         self.assertEqual([entry.key for entry in entries], ["alpha", "beta", "gamma"])
         self.assertEqual([item.id for item in entries[0].streams], [6, 5, 1])
 
+    def test_name_only_mode_groups_spaced_and_attached_resolution_variants(self):
+        variants = [
+            "M+ LaLigaTV",
+            "M+ LaLigaTV HD",
+            "M+ LaLigaTVHD",
+            "M+ LaLigaTV SD",
+            "M+ LaLigaTVSD",
+            "M+ LaLigaTV FHD",
+            "M+ LaLigaTVFHD",
+            "M+ LaLigaTV UHD",
+            "M+ LaLigaTVUHD",
+            "M+ LaLigaTV 4K",
+            "M+ LaLigaTV4K",
+            "M+ LaLigaTV 2160p",
+            "M+ LaLigaTV2160p",
+            "M+ LaLigaTV 1080p",
+            "M+ LaLigaTV1080p",
+            "M+ LaLigaTV 720p",
+            "M+ LaLigaTV720p",
+        ]
+        entries = grouped([stream(i, name, f"provider-{i}") for i, name in enumerate(variants, 1)], True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "mlaligatv")
+
+    def test_name_only_mode_strips_attached_codec_and_fps_suffixes(self):
+        variants = [
+            "M+ LaLigaTV",
+            "M+ LaLigaTVHEVC",
+            "M+ LaLigaTVH265",
+            "M+ LaLigaTVH.265",
+            "M+ LaLigaTV50FPS",
+            "M+ LaLigaTV HD HEVC 50FPS",
+        ]
+        entries = grouped([stream(i, name, f"provider-{i}") for i, name in enumerate(variants, 1)], True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "mlaligatv")
+
+    def test_name_only_mode_strips_stacked_attached_markers(self):
+        entries = grouped([
+            stream(1, "LaLigaTV"),
+            stream(2, "LaLigaTVHDHEVC50FPS"),
+        ], True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "laligatv")
+
+    def test_name_only_mode_keeps_channel_number_before_trailing_hd(self):
+        entries = grouped([
+            stream(1, "LaLigaTV"),
+            stream(2, "LaLigaTV235"),
+            stream(3, "LaLigaTV235HD"),
+        ], True)
+        self.assertEqual([entry.key for entry in entries], ["laligatv", "laligatv235"])
+        self.assertEqual([item.id for item in entries[1].streams], [2, 3])
+
+    def test_name_only_mode_groups_spaced_fhd_and_fps_with_base_name(self):
+        entries = grouped([
+            stream(1, "LaLigaTV"),
+            stream(2, "LaLigaTV FHD 50FPS"),
+        ], True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "laligatv")
+
+    def test_name_only_mode_keeps_nonterminal_hd_marker(self):
+        entries = grouped([
+            stream(1, "LaLigaTV"),
+            stream(2, "LaLigaTVHD235"),
+        ], True)
+        self.assertEqual([entry.key for entry in entries], ["laligatv", "laligatvhd235"])
+
+    def test_name_only_mode_preserves_fullhd_as_a_whole_word(self):
+        entries = grouped([
+            stream(1, "FULL"),
+            stream(2, "FULLHD"),
+        ], True)
+        self.assertEqual([entry.key for entry in entries], ["full", "fullhd"])
+
+    def test_original_mode_retains_original_cleaning_and_tvg_id_grouping(self):
+        entries = grouped([
+            stream(1, "LaLigaTV", "base"),
+            stream(2, "LaLigaTV FHD 50FPS", "other"),
+            stream(3, "LaLigaTVHDHEVC50FPS", "stacked"),
+            stream(4, "LaLigaTV235HD", "numbered"),
+            stream(5, "LaLigaTVHD235", "middle-marker"),
+            stream(6, "FULL", "full"),
+            stream(7, "FULLHD", "fullhd"),
+        ], False)
+        self.assertEqual(
+            [entry.key for entry in entries],
+            ["laligatv", "laligatvhdhevc50fps", "laligatv235hd",
+             "laligatvhd235", "full", "fullhd"],
+        )
+        self.assertEqual([item.id for item in entries[0].streams], [2, 1])
+
+    def test_name_only_mode_preserves_channel_numbers_and_nonterminal_text(self):
+        names = [
+            "LaLigaTV",
+            "LaLigaTV 235",
+            "LaLigaTV235",
+            "HDMI News",
+            "ChannelHDB",
+            "ChannelHD2",
+            "ChannelHDPlus",
+            "ChannelFULL",
+            "ChannelFULLHD",
+        ]
+        entries = grouped([stream(i, name) for i, name in enumerate(names, 1)], True)
+        self.assertEqual(
+            [entry.key for entry in entries],
+            ["laligatv", "laligatv235", "hdminews", "channelhdb",
+             "channelhd2", "channelhdplus", "channelfull", "channelfullhd"],
+        )
+        self.assertEqual(entries[1].name, "LaLigaTV235")
+        attached = grouped([stream(20, "M+ LaLigaTVHD")], True)
+        self.assertEqual(attached[0].name, "M+ LaLigaTVHD")
+
+    def test_name_only_mode_groups_equivalent_provider_names_with_different_ids(self):
+        entries = grouped([
+            stream(1, "M+ LaLigaTVHD", "provider-one"),
+            stream(2, "M+ LaLigaTV UHD", "provider-two"),
+        ], True)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].key, "mlaligatv")
+        self.assertEqual({item.tvg_id for item in entries[0].streams}, {"provider-one", "provider-two"})
+
+    def test_original_mode_keeps_original_keys_for_attached_markers(self):
+        entries = grouped([
+            stream(1, "M+ LaLigaTV", "one"),
+            stream(2, "M+ LaLigaTVHD", "two"),
+        ], False)
+        self.assertEqual([entry.key for entry in entries], ["mlaligatv", "mlaligatvhd"])
+
     def test_failover_quality_order_is_identical_in_both_modes(self):
         variants = [
             stream(1, "Channel HD", "id-a", account=2),
