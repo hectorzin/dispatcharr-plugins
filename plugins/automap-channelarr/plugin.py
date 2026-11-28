@@ -136,8 +136,6 @@ def _read_snapshot(config):
         ChannelStream,
         Stream,
     )
-    from apps.epg.models import EPGData
-
     rules = config.rules + config.event_rules
     names = {group for rule in rules for _account, group in rule.groups}
     names |= {rule.target for rule in rules if rule.target}
@@ -186,12 +184,46 @@ def _read_snapshot(config):
     ):
         links.setdefault(channel_id, []).append(stream_id)
 
-    tvg_ids = {s.tvg_id for pool in streams.values() for s in pool if s.tvg_id}
-    epg_ids = {}
-    for tvg_id, epg_id in (
-        EPGData.objects.filter(tvg_id__in=tvg_ids).order_by("id").values_list("tvg_id", "id")
-    ):
-        epg_ids.setdefault(tvg_id, epg_id)
+    # Reuse Dispatcharr's native active EPG catalog and exact-name index. The
+    # catalog includes alternative_names on the patched fork; 0.34.1 omits
+    # that field and the native index is not available, so retain its primary
+    # display names as exact candidates there.
+    from apps.channels import epg_matching
+
+    catalog, epg_tvg_index = epg_matching.build_epg_matching_catalog()
+    epg_ids = {
+        tvg_id: row["id"]
+        for tvg_id, row in epg_tvg_index.items()
+        if tvg_id
+    }
+    epg_name_ids = {}
+    ambiguous_epg_names = set()
+    native_name_index = getattr(epg_matching, "build_epg_name_matching_indexes", None)
+    if native_name_index:
+        exact_names, _ambiguous_normalized = native_name_index(catalog)
+        # Native index values are either an EPG row or None for collisions.
+        for name, row in exact_names.items():
+            epg_name_ids[name] = row["id"] if row else None
+        ambiguous_epg_names.update(
+            name for name, row in exact_names.items() if row is None
+        )
+    else:
+        # Official 0.34.1 indexes primary names only. Collapse duplicate EPG
+        # rows sharing a TVG-ID to the catalog's preferred (priority) row.
+        candidates = {}
+        for row in catalog:
+            name = row.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            key = name.strip().casefold()
+            identity = ("tvg_id", row["tvg_id"]) if row.get("tvg_id") else ("id", row["id"])
+            candidates.setdefault(key, {}).setdefault(identity, row)
+        for key, identities in candidates.items():
+            if len(identities) == 1:
+                epg_name_ids[key] = next(iter(identities.values()))["id"]
+            else:
+                epg_name_ids[key] = None
+                ambiguous_epg_names.add(key)
 
     return Snapshot(
         streams=streams,
@@ -200,6 +232,8 @@ def _read_snapshot(config):
         channels=channels,
         links={channel_id: tuple(ids) for channel_id, ids in links.items()},
         epg_ids=epg_ids,
+        epg_name_ids=epg_name_ids,
+        ambiguous_epg_names=frozenset(ambiguous_epg_names),
     )
 
 

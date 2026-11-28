@@ -34,6 +34,8 @@ class Snapshot:
     channels: dict = field(default_factory=dict)  # channel id -> ChannelInfo, every channel
     links: dict = field(default_factory=dict)  # channel id -> (stream id, ...) in order
     epg_ids: dict = field(default_factory=dict)  # tvg_id -> EPGData id
+    epg_name_ids: dict = field(default_factory=dict)  # exact display name -> EPGData id or None if ambiguous
+    ambiguous_epg_names: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -430,9 +432,9 @@ def _plan_actions(pools, snapshot, state, creates, deletions):
             if tvg_id:
                 if channel.tvg_id != tvg_id:
                     fields["tvg_id"] = tvg_id
-                epg_id = snapshot.epg_ids.get(tvg_id)
-                if epg_id is not None and channel.epg_data_id != epg_id:
-                    fields["epg_data"] = epg_id
+            epg_id = _suggest_epg_id(entry.name, tvg_id or channel.tvg_id, snapshot)
+            if channel.epg_data_id is None and epg_id is not None:
+                fields["epg_data"] = epg_id
             if pool.is_event:
                 if channel.name != entry.name:
                     fields["name"] = entry.name
@@ -465,7 +467,7 @@ def _plan_actions(pools, snapshot, state, creates, deletions):
                 name=entry.name,
                 group_name=pool.target_name,
                 tvg_id=primary.tvg_id,
-                epg_id=snapshot.epg_ids.get(primary.tvg_id) if primary.tvg_id else None,
+                epg_id=_suggest_epg_id(entry.name, primary.tvg_id, snapshot),
                 logo_url=primary.logo_url,
                 stream_ids=tuple(s.id for s in entry.streams),
             ))
@@ -477,3 +479,17 @@ def _plan_actions(pools, snapshot, state, creates, deletions):
         actions.append(DeleteChannel(channel.id, channel.name, channel.number, reason))
         state = state.forget(pool_id, key)
     return actions, state, summary
+
+
+def _suggest_epg_id(name, tvg_id, snapshot):
+    """Resolve only exact, unambiguous suggestions; never fuzzy-match."""
+    by_id = snapshot.epg_ids.get(tvg_id.strip().lower()) if tvg_id else None
+    key = name.strip().casefold() if isinstance(name, str) else ""
+    by_name = None
+    if key and key not in snapshot.ambiguous_epg_names:
+        by_name = snapshot.epg_name_ids.get(key)
+    # A valid ID and exact display name that disagree are a conflict. Do not
+    # choose one implicitly: doing so could silently attach the wrong guide.
+    if by_id is not None and by_name is not None and by_id != by_name:
+        return None
+    return by_id if by_id is not None else by_name

@@ -479,6 +479,146 @@ class GroupingModeTests(unittest.TestCase):
             for action in result.actions
         ))
 
+    def test_new_channel_uses_exact_epg_display_name_when_tvg_id_is_missing(self):
+        result = plan(
+            make_config(),
+            Snapshot(
+                streams={(None, "Source"): (stream(1, "DAZN MOTO GP FULL"),)},
+                group_ids={"Source": 10},
+                epg_name_ids={"dazn moto gp full": 91},
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        created = next(a for a in result.actions if isinstance(a, CreateChannel))
+        self.assertEqual(created.epg_id, 91)
+
+    def test_new_channel_uses_exact_alternative_display_name(self):
+        result = plan(
+            make_config(),
+            Snapshot(
+                streams={(None, "Source"): (stream(1, "DAZN MOTO"),)},
+                group_ids={"Source": 10},
+                epg_name_ids={"dazn moto": 92},
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        created = next(a for a in result.actions if isinstance(a, CreateChannel))
+        self.assertEqual(created.epg_id, 92)
+
+    def test_existing_unassigned_channel_gets_name_match_without_other_changes(self):
+        result = plan(
+            make_config(),
+            Snapshot(
+                streams={(None, "Source"): (stream(1, "DAZN RALLY TV", "bad-id"),)},
+                group_ids={"Source": 10},
+                channels={5: ChannelInfo(5, "stable", "DAZN RALLY TV", 100, 10,
+                                         tvg_id="bad-id")},
+                links={5: (1,)},
+                epg_name_ids={"dazn rally tv": 93},
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        update = next(a for a in result.actions if isinstance(a, UpdateChannel))
+        self.assertEqual(update.fields, {"epg_data": 93})
+        self.assertEqual(update.number, 100)
+        self.assertEqual(update.stream_ids, (1,))
+
+    def test_existing_manual_epg_is_never_replaced_by_id_or_name(self):
+        result = plan(
+            make_config(),
+            Snapshot(
+                streams={(None, "Source"): (stream(1, "Movistar Plus+", "valid-id"),)},
+                group_ids={"Source": 10},
+                channels={5: ChannelInfo(5, "stable", "Movistar Plus+", 100, 10,
+                                         tvg_id="old-id", epg_data_id=777)},
+                links={5: (1,)},
+                epg_ids={"valid-id": 94},
+                epg_name_ids={"movistar plus+": 95},
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        self.assertFalse(any(
+            isinstance(a, UpdateChannel) and "epg_data" in a.fields
+            for a in result.actions
+        ))
+
+    def test_conflicting_exact_tvg_id_and_name_leave_new_channel_unmatched(self):
+        result = plan(
+            make_config(),
+            Snapshot(
+                streams={(None, "Source"): (stream(1, "Movistar Plus+", "wrong-guide"),)},
+                group_ids={"Source": 10},
+                epg_ids={"wrong-guide": 96},
+                epg_name_ids={"movistar plus+": 97},
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        created = next(a for a in result.actions if isinstance(a, CreateChannel))
+        self.assertIsNone(created.epg_id)
+
+    def test_conflicting_existing_tvg_id_and_name_do_not_force_epg_change(self):
+        result = plan(
+            make_config(),
+            Snapshot(
+                streams={(None, "Source"): (stream(1, "Movistar Plus+", "wrong-guide"),)},
+                group_ids={"Source": 10},
+                channels={5: ChannelInfo(5, "stable", "Movistar Plus+", 100, 10,
+                                         tvg_id="wrong-guide")},
+                links={5: (1,)},
+                epg_ids={"wrong-guide": 96},
+                epg_name_ids={"movistar plus+": 97},
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        self.assertFalse(any(
+            isinstance(a, UpdateChannel) and "epg_data" in a.fields
+            for a in result.actions
+        ))
+
+    def test_ambiguous_exact_names_are_not_assigned(self):
+        result = plan(
+            make_config(),
+            Snapshot(
+                streams={(None, "Source"): (stream(1, "LALIGA TV HYPERMOTION"),)},
+                group_ids={"Source": 10},
+                epg_name_ids={"laliga tv hypermotion": None},
+                ambiguous_epg_names=frozenset({"laliga tv hypermotion"}),
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        created = next(a for a in result.actions if isinstance(a, CreateChannel))
+        self.assertIsNone(created.epg_id)
+
+    def test_numbered_laliga_channels_keep_distinct_exact_epg_identity(self):
+        result = plan(
+            make_config(True),
+            Snapshot(
+                streams={(None, "Source"): (
+                    stream(1, "LALIGA TV HYPERMOTION 1"),
+                    stream(2, "LALIGA TV HYPERMOTION 2"),
+                )},
+                group_ids={"Source": 10},
+                epg_name_ids={
+                    "laliga tv hypermotion 1": 101,
+                    "laliga tv hypermotion 2": 102,
+                },
+            ),
+            MappingState(),
+            datetime.now(timezone.utc),
+        )
+        created = [a for a in result.actions if isinstance(a, CreateChannel)]
+        self.assertEqual({a.name: a.epg_id for a in created}, {
+            "LALIGA TV HYPERMOTION 1": 101,
+            "LALIGA TV HYPERMOTION 2": 102,
+        })
+
     def test_consecutive_sync_adds_stream_without_changing_channel_identity(self):
         config = make_config()
         original = stream(1, "Channel HD", "guide-id")
