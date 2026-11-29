@@ -31,6 +31,7 @@ class Entry:
     streams: tuple  # StreamInfo in failover order, after the quality cap
     start_dt: datetime | None = None  # events only
     epg_identity: object | None = None
+    epg_conflict: bool = False
 
 
 # ISO 3166-1 alpha-2 and alpha-3 codes. Only these count as country prefixes
@@ -148,36 +149,62 @@ def build_channel_entries(streams, config):
 
 
 def _build_epg_identity_entries(named, config):
-    """Use a confirmed EPG identity; exact normalized names are fallback only
-    for streams without a confirmed identity. Conflicting identities never merge."""
+    """Keep normalized names as the base groups, then join groups only when
+    each name has one unambiguous shared EPG identity. Missing or contradictory
+    identities never split a name group; an ambiguous name cannot bridge two
+    otherwise distinct identity groups."""
+    name_of = []
     identities_by_name = {}
-    for stream, cleaned in named:
-        identity = getattr(stream, "epg_identity", None)
-        if identity:
-            identities_by_name.setdefault(normalize_name_only_key(cleaned), set()).add(identity)
-    records = []
+    first_stream_by_name = {}
     for stream, cleaned in named:
         name_key = normalize_name_only_key(cleaned)
+        name_of.append(name_key)
+        first_stream_by_name.setdefault(name_key, len(first_stream_by_name))
         identity = getattr(stream, "epg_identity", None)
-        related = identities_by_name.get(name_key, set())
         if identity:
-            key = ("epg", identity)
-        else:
-            key = ("name", name_key)
-        records.append((stream, cleaned, key, name_key))
-    order, members, variants, name_keys = [], {}, {}, {}
-    for stream, cleaned, key, name_key in records:
-        if key not in members:
-            order.append(key); members[key], variants[key], name_keys[key] = [], [], []
-        members[key].append(stream); variants[key].append(cleaned)
-        if name_key not in name_keys[key]: name_keys[key].append(name_key)
+            identities_by_name.setdefault(name_key, set()).add(identity)
+
+    parent = {name: name for name in first_stream_by_name}
+
+    def find(name):
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    identity_owner = {}
+    for name in first_stream_by_name:
+        identities = identities_by_name.get(name, set())
+        if len(identities) != 1:
+            continue
+        identity = next(iter(identities))
+        other = identity_owner.setdefault(identity, name)
+        left, right = find(name), find(other)
+        if left != right:
+            keep, drop = sorted((left, right), key=first_stream_by_name.get)
+            parent[drop] = keep
+
+    order, members, variants, name_keys, merged_identities = [], {}, {}, {}, {}
+    for (stream, cleaned), name_key in zip(named, name_of):
+        root = find(name_key)
+        if root not in members:
+            order.append(root)
+            members[root], variants[root], name_keys[root], merged_identities[root] = [], [], [], set()
+        members[root].append(stream)
+        variants[root].append(cleaned)
+        if name_key not in name_keys[root]:
+            name_keys[root].append(name_key)
+        identity = getattr(stream, "epg_identity", None)
+        if identity:
+            merged_identities[root].add(identity)
     return tuple(
         Entry(
             key=repr(key),
             name=pick_display_name(variants[key]),
             name_keys=tuple(name_keys[key]),
             streams=order_streams(members[key], config.cap_rank),
-            epg_identity=key[1] if key[0] == "epg" else None,
+            epg_identity=(next(iter(merged_identities[key])) if len(merged_identities[key]) == 1 else None),
+            epg_conflict=len(merged_identities[key]) > 1,
         )
         for key in order
     )

@@ -66,14 +66,46 @@ class GroupingModeTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual({s.id for s in items[0].streams}, {1, 2})
 
-    def test_epg_identity_fallback_and_conflict_are_separate(self):
+    def test_epg_identity_preserves_name_group_despite_missing_and_conflicting_ids(self):
         items = build_channel_entries((
             StreamInfo(1, "Same HD", "id-a", epg_identity=("id", "a")),
             StreamInfo(2, "Same HD", "id-b", epg_identity=("id", "b")),
             StreamInfo(3, "No EPG HD"),
             StreamInfo(4, "No EPG"),
         ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 2)
+        same_name = next(item for item in items if item.name == "Same")
+        self.assertEqual({stream.id for stream in same_name.streams}, {1, 2})
+        self.assertIsNone(same_name.epg_identity)
+
+    def test_name_group_keeps_all_fourteen_streams_when_only_six_have_identity(self):
+        items = build_channel_entries(tuple(
+            StreamInfo(i, "LA 1 HD" if i % 2 else "LA 1", f"la-{i}",
+                       epg_identity=("epg", "la1") if i <= 6 else None)
+            for i in range(1, 15)
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items[0].streams), 14)
+        self.assertEqual(items[0].epg_identity, ("epg", "la1"))
+
+    def test_one_unidentified_stream_does_not_split_seven_stream_name_group(self):
+        items = build_channel_entries(tuple(
+            StreamInfo(i, "Telecinco" if i == 7 else "Telecinco HD", f"tele-{i}",
+                       epg_identity=None if i == 7 else ("epg", "telecinco"))
+            for i in range(1, 8)
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 1)
+        self.assertEqual({stream.id for stream in items[0].streams}, set(range(1, 8)))
+
+    def test_ambiguous_name_does_not_bridge_distinct_identity_groups(self):
+        items = build_channel_entries((
+            StreamInfo(1, "Shared Name", "a", epg_identity=("id", "a")),
+            StreamInfo(2, "Shared Name", "b", epg_identity=("id", "b")),
+            StreamInfo(3, "Name A", "a", epg_identity=("id", "a")),
+            StreamInfo(4, "Name B", "b", epg_identity=("id", "b")),
+        ), make_config(grouping_mode="epg_identity_name"))
         self.assertEqual(len(items), 3)
+        self.assertEqual({stream.id for entry in items for stream in entry.streams}, {1, 2, 3, 4})
 
     def test_legacy_config_without_option_defaults_to_original_mode(self):
         self.assertFalse(make_config().group_by_normalized_name)

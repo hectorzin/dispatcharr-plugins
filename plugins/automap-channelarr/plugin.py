@@ -244,6 +244,7 @@ def _read_snapshot(config):
             tvg_id=row["tvg_id"],
             epg_data_id=row["epg_data_id"],
             epg_identity=epg_identity,
+            epg_tvg_identity=tvg_identity,
             epg_conflict=epg_conflict,
         )
     links = {}
@@ -451,23 +452,35 @@ def _validate_merge(action, ownership_state):
             if (row.get("tvg_id") or "").strip().casefold() == tvg_id and tvg_id
         }
         if channel.epg_data_id is not None and assigned is None:
-            return None, True
+            return None, True, None
         if tvg_id and len(candidates) > 1:
-            return None, True
+            return None, True, None
         by_tvg = next(iter(candidates)) if candidates else None
         if assigned is not None and by_tvg is not None and assigned != by_tvg:
-            return None, True
-        return assigned or by_tvg, False
+            return None, True, by_tvg
+        return assigned or by_tvg, False, by_tvg
 
+    links_by_channel = {}
+    for channel_id, stream_id in ChannelStream.objects.select_for_update().filter(
+        channel_id__in=(survivor.pk, redundant.pk)
+    ).values_list("channel_id", "stream_id"):
+        links_by_channel.setdefault(channel_id, set()).add(stream_id)
     for channel in (survivor, redundant):
-        identity, conflict = channel_identity(channel)
+        identity, conflict, tvg_identity = channel_identity(channel)
         if conflict or identity != action.epg_identity:
             raise RuntimeError("fusion aborted: EPG identity is missing, ambiguous or contradictory")
+        if (
+            tvg_identity != action.epg_identity
+            and not (links_by_channel.get(channel.pk, set()) & set(action.stream_ids))
+        ):
+            raise RuntimeError(
+                "fusion aborted: EPG association alone does not prove stream identity equivalence"
+            )
 
     blocked = _fusion_blockers(Channel, (redundant.pk,)).get(redundant.pk, ())
     if blocked:
         raise RuntimeError("fusion aborted: " + "; ".join(blocked))
-    links = set(ChannelStream.objects.filter(channel=redundant).values_list("stream_id", flat=True))
+    links = links_by_channel.get(redundant.pk, set())
     if not links.issubset(action.stream_ids):
         raise RuntimeError("fusion aborted: redundant channel has unplanned stream associations")
 

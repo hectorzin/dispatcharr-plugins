@@ -93,6 +93,104 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual({item.id for item in entries[0].streams}, {1, 2})
 
+    def test_name_groups_survive_partial_and_contradictory_epg_identity_in_real_plugin(self):
+        account = M3UAccount.objects.create(name="Name base account")
+        group = ChannelGroup.objects.create(name="Name base source")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        la_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="la.one", name="LA 1",
+        )
+        fixture_names = {
+            "LA 1": [("LA 1 HD" if index % 2 else "LA 1", "la.one" if index <= 6 else f"la-unknown-{index}")
+                     for index in range(1, 15)],
+            "LA 2": [("LA 2 HD", "news.one" if index <= 6 else f"la2-unknown-{index}")
+                     for index in range(1, 8)],
+            "Shared Name": [("Shared Name HD", "news.one"), ("Shared Name", "news.two"),
+                            ("Shared Name FULL", "unlisted.shared")],
+        }
+        state = MappingState()
+        pool_id = f"/{group.name}"
+        channels = {}
+        expected_streams = {}
+        initial_links = {}
+        for entry_name, specifications in fixture_names.items():
+            created_streams = [
+                Stream.objects.create(
+                    name=stream_name, tvg_id=tvg_id, m3u_account=account,
+                    channel_group=group,
+                    url=f"http://example.invalid/{entry_name.replace(' ', '-')}/{index}",
+                )
+                for index, (stream_name, tvg_id) in enumerate(specifications)
+            ]
+            channel = Channel.objects.create(
+                channel_number=100 + len(channels), name=entry_name,
+                tvg_id=specifications[0][1],
+                epg_data=la_epg if entry_name == "LA 1" else None,
+                channel_group=group, user_level=0,
+            )
+            ChannelStream.objects.create(channel=channel, stream=created_streams[0], order=0)
+            channels[entry_name] = channel
+            expected_streams[channel.pk] = (
+                {stream.pk for stream in created_streams}
+                if entry_name != "Shared Name" else {stream.pk for stream in created_streams}
+            )
+            initial_links.setdefault(channel.pk, set()).add(created_streams[0].pk)
+            state = state.remember(pool_id, f"old:{entry_name}", str(channel.uuid))
+            if entry_name == "Shared Name":
+                contradictory_channel = Channel.objects.create(
+                    channel_number=104, name="Shared Name HD", tvg_id="news.two",
+                    epg_data=EPGData.objects.get(tvg_id="news.two"),
+                    channel_group=group, user_level=0,
+                )
+                ChannelStream.objects.create(
+                    channel=contradictory_channel, stream=created_streams[1], order=0,
+                )
+                channels["Shared Name conflicting"] = contradictory_channel
+                expected_streams[contradictory_channel.pk] = {created_streams[1].pk}
+                initial_links.setdefault(contradictory_channel.pk, set()).add(created_streams[1].pk)
+                state = state.remember(
+                    pool_id, "old:shared-conflict", str(contradictory_channel.uuid)
+                )
+
+        config, errors, _warnings = load_config(
+            {"rules": f"{group.name} = 100", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        with tempfile.TemporaryDirectory(prefix="automap-name-base-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            with self.assertLogs("automap-name-base-test", level="WARNING") as captured:
+                result = Plugin().run("run_now", {}, {
+                    "logger": logging.getLogger("automap-name-base-test"),
+                    "settings": {"rules": f"{group.name} = 100", "grouping_mode": "epg_identity_name"},
+                    "data_dir": data_dir,
+                })
+
+        self.assertEqual(result["status"], "success", result)
+        self.assertIn("conflicting stream EPG identities", "\n".join(captured.output))
+        self.assertEqual(set(Channel.objects.filter(channel_group=group).values_list("pk", flat=True)),
+                         set(expected_streams))
+        for channel_id, stream_ids in expected_streams.items():
+            actual = set(ChannelStream.objects.filter(
+                channel_id=channel_id
+            ).values_list("stream_id", flat=True))
+            self.assertTrue(stream_ids.issubset(actual))
+        for channel_id, stream_ids in initial_links.items():
+            self.assertTrue(stream_ids.issubset(set(ChannelStream.objects.filter(
+                channel_id=channel_id
+            ).values_list("stream_id", flat=True))))
+        self.assertEqual(len(expected_streams[channels["LA 1"].pk]), 14)
+        self.assertEqual(len(expected_streams[channels["LA 2"].pk]), 7)
+        self.assertEqual(len(expected_streams[channels["Shared Name"].pk]), 3)
+        channels["Shared Name"].refresh_from_db()
+        self.assertIsNone(channels["Shared Name"].epg_data_id)
+        self.assertEqual(channels["Shared Name"].tvg_id, "news.one")
+        channels["Shared Name conflicting"].refresh_from_db()
+        self.assertEqual(channels["Shared Name conflicting"].epg_data_id,
+                         EPGData.objects.get(tvg_id="news.two").id)
+
     def test_conflicting_xmltv_equivalence_declarations_do_not_merge(self):
         catalog = [
             {"id": 101, "tvg_id": "a", "equivalent_tvg_ids": ["b"], "name": "A"},
@@ -333,6 +431,56 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             channel=fixture["survivor"], channel_profile=profile, enabled=False
         ).exists())
 
+    def test_shared_epg_assignment_without_stream_evidence_does_not_prove_fusion(self):
+        account = M3UAccount.objects.create(name="Assignment only account")
+        group = ChannelGroup.objects.create(name="Assignment only group")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        epg = EPGData.objects.get(tvg_id="movistarplus.dazmot")
+        first = Stream.objects.create(
+            name="Sports One", tvg_id="movistarplus.dazmot", m3u_account=account,
+            channel_group=group, url="http://example.invalid/assignment-one",
+        )
+        second = Stream.objects.create(
+            name="Sports Extra", tvg_id="movistarplus.dazmot", m3u_account=account,
+            channel_group=group, url="http://example.invalid/assignment-two",
+        )
+        first_channel = Channel.objects.create(
+            channel_number=91, name="Sports One", tvg_id="", epg_data=epg,
+            channel_group=group, user_level=0,
+        )
+        second_channel = Channel.objects.create(
+            channel_number=92, name="Another Label", tvg_id="", epg_data=epg,
+            channel_group=group, user_level=0,
+        )
+        config, errors, _warnings = load_config(
+            {"rules": f"{group.name} = 90", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "old-one", str(first_channel.uuid))
+            .remember(config.rules[0].pool_id, "old-two", str(second_channel.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-assignment-only-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            with self.assertLogs("automap-assignment-only-test", level="WARNING") as captured:
+                result = Plugin().run("run_now", {}, {
+                    "logger": logging.getLogger("automap-assignment-only-test"),
+                    "settings": {
+                        "rules": f"{group.name} = 90",
+                        "grouping_mode": "epg_identity_name",
+                    },
+                    "data_dir": data_dir,
+                })
+        self.assertEqual(result["status"], "success", result)
+        self.assertIn("EPG association alone does not prove", "\n".join(captured.output))
+        self.assertEqual(set(Channel.objects.filter(channel_group=group).values_list("pk", flat=True)),
+                         {first_channel.pk, second_channel.pk})
+        self.assertFalse(ChannelStream.objects.filter(stream__in=(first, second), channel_id=second_channel.pk).exists())
+
     def test_manually_owned_channel_is_never_fused_or_deleted(self):
         fixture = self._managed_moto_pair(manual_redundant=True)
         manual = fixture["redundant"]
@@ -435,9 +583,20 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             channel=redundant, start_time=now,
             end_time=now + timedelta(hours=1),
         )
+        original_links = {}
+        for channel_id, stream_id in ChannelStream.objects.filter(
+            channel_id__in=(fixture["survivor"].pk, redundant.pk)
+        ).values_list("channel_id", "stream_id"):
+            original_links.setdefault(channel_id, set()).add(stream_id)
+        channel_ids = {fixture["survivor"].pk, redundant.pk}
         self.assertEqual(self._run_plugin(fixture)["status"], "success")
         self.assertEqual(self._run_plugin(fixture)["status"], "success")
         self.assertTrue(Channel.objects.filter(pk=redundant.pk).exists())
+        self.assertEqual(set(Channel.objects.filter(pk__in=channel_ids).values_list("pk", flat=True)), channel_ids)
+        for channel_id, stream_ids in original_links.items():
+            self.assertTrue(stream_ids.issubset(set(ChannelStream.objects.filter(
+                channel_id=channel_id
+            ).values_list("stream_id", flat=True))))
 
 
 if __name__ == "__main__":

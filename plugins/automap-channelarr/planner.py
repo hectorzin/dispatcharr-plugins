@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 from datetime import timezone as dt_timezone
 
 from .events import build_event_entries
-from .names import build_channel_entries, clean_display_name, normalize_key
+from .names import (
+    build_channel_entries, clean_display_name, normalize_key,
+    normalize_name_only_key,
+)
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,7 @@ class ChannelInfo:
     tvg_id: str | None = None
     epg_data_id: int | None = None
     epg_identity: object | None = None
+    epg_tvg_identity: object | None = None
     epg_conflict: bool = False
 
 
@@ -232,6 +236,15 @@ def _build_entries(pools, config, now_local, warnings):
         entries = build_channel_entries(pool.streams, config)
         pool.entries = {e.key: e for e in entries}
         pool.active = [e.key for e in entries]
+        for entry in entries:
+            if entry.epg_conflict:
+                identities = sorted(
+                    {repr(stream.epg_identity) for stream in entry.streams if stream.epg_identity}
+                )
+                warnings.append(
+                    f"'{entry.name}': conflicting stream EPG identities {identities}; "
+                    "keeping the normalized-name group intact and preserving its existing EPG settings"
+                )
         if not entries:
             warnings.append(
                 f"{pool.rule.where}: no current streams, "
@@ -294,6 +307,8 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                             continue
                         name = (
                             c.name if pool.is_event
+                            else normalize_name_only_key(clean_display_name(c.name, config.token_re))
+                            if config.grouping_mode == "epg_identity_name"
                             else normalize_key(clean_display_name(c.name, config.token_re))
                         )
                         by_name.setdefault(name, []).append(c)
@@ -390,9 +405,49 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         owner_by_uuid = {uuid: key for key, (uuid, _missing) in prior.items() if uuid}
         for key in pool.active:
             entry = pool.entries[key]
-            if not entry.epg_identity:
-                continue
             expected_stream_ids = tuple(stream.id for stream in entry.streams)
+            if not entry.epg_identity:
+                if entry.epg_conflict:
+                    entry_name_keys = set(entry.name_keys)
+                    for channel in snapshot.channels.values():
+                        if channel.group_id != target_id:
+                            continue
+                        linked = set(snapshot.links.get(channel.id, ()))
+                        channel_name_key = normalize_name_only_key(
+                            clean_display_name(channel.name, config.token_re)
+                        )
+                        if not (
+                            linked.intersection(expected_stream_ids)
+                            or (
+                                channel.uuid in owner_by_uuid
+                                and channel_name_key in entry_name_keys
+                            )
+                        ):
+                            continue
+                        if channel.uuid in owner_by_uuid:
+                            protected.add(channel.id)
+                        warnings.append(
+                            f"fusion BLOCKED: channel #{_format_number(channel.number)} id {channel.id}; "
+                            f"no single EPG identity; streams {tuple(linked)}; "
+                            "conflicting stream identities keep the normalized-name group intact"
+                        )
+                else:
+                    # Without a unique EPG identity, old tracked groups can no
+                    # longer be safely consolidated. Keep same-name mappings
+                    # while the name group is active; ordinary grace cleanup
+                    # can resume after it disappears from the provider.
+                    entry_name_keys = set(entry.name_keys)
+                    for channel in snapshot.channels.values():
+                        channel_name_key = normalize_name_only_key(
+                            clean_display_name(channel.name, config.token_re)
+                        )
+                        if (
+                            channel.group_id == target_id
+                            and channel.uuid in owner_by_uuid
+                            and channel_name_key in entry_name_keys
+                        ):
+                            protected.add(channel.id)
+                continue
             candidates = [
                 channel for channel in snapshot.channels.values()
                 if channel.group_id == target_id
@@ -407,6 +462,10 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 if channel.uuid in owner_by_uuid
                 and channel.epg_identity == entry.epg_identity
                 and not channel.epg_conflict
+                and (
+                    channel.epg_tvg_identity == entry.epg_identity
+                    or bool(set(snapshot.links.get(channel.id, ())) & set(expected_stream_ids))
+                )
             ]
             if len(compatible) < 2:
                 for channel in candidates:
@@ -414,6 +473,11 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         reason = "channel is not tracked as AutoMap-owned in this mapping pool"
                     elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
                         reason = "channel TVG-ID and EPG association conflict or differ from this identity"
+                    elif (
+                        channel.epg_tvg_identity != entry.epg_identity
+                        and not (set(snapshot.links.get(channel.id, ())) & set(expected_stream_ids))
+                    ):
+                        reason = "EPG association alone does not prove stream identity equivalence"
                     else:
                         continue
                     survivor = compatible[0] if compatible else None
@@ -597,14 +661,17 @@ def _plan_actions(pools, snapshot, state, creates, deletions, fusion_survivor_id
             fields = {}
             tvg_id = entry.streams[0].tvg_id
             if (
-                channel.id not in fusion_survivor_ids
+                not entry.epg_conflict
+                and channel.id not in fusion_survivor_ids
                 and not state.preserves_channel_config(channel.uuid)
                 and tvg_id
                 and channel.tvg_id != tvg_id
             ):
                 fields["tvg_id"] = tvg_id
-            epg_id = _suggest_epg_id(entry.name, tvg_id or channel.tvg_id, snapshot)
-            if channel.epg_data_id is None and epg_id is not None:
+            epg_id = None if entry.epg_conflict else _suggest_epg_id(
+                entry.name, tvg_id or channel.tvg_id, snapshot
+            )
+            if not entry.epg_conflict and channel.epg_data_id is None and epg_id is not None:
                 fields["epg_data"] = epg_id
             if pool.is_event:
                 if channel.name != entry.name:
@@ -637,8 +704,10 @@ def _plan_actions(pools, snapshot, state, creates, deletions, fusion_survivor_id
                 number=number,
                 name=entry.name,
                 group_name=pool.target_name,
-                tvg_id=primary.tvg_id,
-                epg_id=_suggest_epg_id(entry.name, primary.tvg_id, snapshot),
+                tvg_id=None if entry.epg_conflict else primary.tvg_id,
+                epg_id=None if entry.epg_conflict else _suggest_epg_id(
+                    entry.name, primary.tvg_id, snapshot
+                ),
                 logo_url=primary.logo_url,
                 stream_ids=tuple(s.id for s in entry.streams),
             ))
