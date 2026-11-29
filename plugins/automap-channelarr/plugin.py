@@ -30,6 +30,7 @@ from .planner import (
     CreateChannel,
     CreateGroup,
     DeleteChannel,
+    MergeChannels,
     Snapshot,
     UpdateChannel,
     describe,
@@ -93,7 +94,13 @@ def _execute(settings, log, context, dry_run, triggered_by):
     if not config.rules and not config.event_rules:
         return {"status": "success", "message": "No rules configured, nothing to do."}
 
-    state_file = _state_path(context)
+    if dry_run:
+        state_file = os.path.join(_data_dir(context), _STATE_FILENAME)
+        legacy_state = os.path.join(os.path.dirname(os.path.abspath(__file__)), _STATE_FILENAME)
+        if not os.path.exists(state_file) and os.path.exists(legacy_state):
+            state_file = legacy_state
+    else:
+        state_file = _state_path(context)
     state = load_state(state_file)
     now_local = datetime.now(dt_timezone.utc).astimezone()
 
@@ -104,9 +111,20 @@ def _execute(settings, log, context, dry_run, triggered_by):
     for action in run.actions:
         log.info(f"{prefix}: {verb}{describe(action)}")
     if not dry_run:
-        with transaction.atomic():
-            final_state = _apply(run)
-        save_state(state_file, final_state)
+        fusions = [action for action in run.actions if isinstance(action, MergeChannels)]
+        if fusions:
+            old_state_bytes = _read_optional_bytes(state_file)
+            try:
+                with transaction.atomic():
+                    final_state = _apply(run, ownership_state=state)
+                    save_state(state_file, final_state, strict=True)
+            except Exception:
+                _restore_optional_bytes(state_file, old_state_bytes)
+                raise
+        else:
+            with transaction.atomic():
+                final_state = _apply(run, ownership_state=state)
+            save_state(state_file, final_state)
 
     for warning in run.warnings:
         log.warning(f"{prefix}: {warning}")
@@ -142,6 +160,33 @@ def _read_snapshot(config):
     group_ids = dict(ChannelGroup.objects.filter(name__in=names).values_list("name", "id"))
 
     streams = {}
+    from apps.channels import epg_matching
+    catalog, epg_tvg_index = epg_matching.build_epg_matching_catalog()
+    identity_builder = getattr(epg_matching, "_epg_identity_map", None)
+    if identity_builder:
+        row_identity = identity_builder(catalog)
+    else:
+        # Official Dispatcharr versions without declared-ID equivalence support:
+        # each exact TVG-ID is its own identity; use the public bulk catalog only.
+        row_identity = {
+            id(row): (
+                ("tvg_id", row["tvg_id"].strip().casefold())
+                if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
+                else ("id", row["id"])
+            )
+            for row in catalog
+        }
+    by_tvg_identity = {}
+    name_candidates = {}
+    for epg_row in catalog:
+        tvg = (epg_row.get("tvg_id") or "").strip().casefold()
+        identity = row_identity.get(id(epg_row), ("tvg_id", tvg))
+        if tvg:
+            by_tvg_identity.setdefault(tvg, set()).add(identity)
+        names = [epg_row.get("name"), *(epg_row.get("alternative_names") or [])]
+        for epg_name in names:
+            if isinstance(epg_name, str) and epg_name.strip():
+                name_candidates.setdefault(epg_name.strip().casefold(), set()).add(identity)
     clashes = set()
     for rule in rules:
         for account, group in rule.groups:
@@ -157,17 +202,39 @@ def _read_snapshot(config):
                 qs = qs.filter(m3u_account__name=account)
             if clash.exists():
                 clashes.add((account, group))
-            streams[(account, group)] = tuple(
-                StreamInfo(**row)
-                for row in qs.order_by("id").values(
+            stream_rows = list(qs.order_by("id").values(
                     "id", "name", "tvg_id", "m3u_account_id", "logo_url"
-                )
-            )
+                ))
+            for row in stream_rows:
+                identities = by_tvg_identity.get((row.get("tvg_id") or "").strip().casefold(), set())
+                if not identities:
+                    identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
+                row["epg_identity"] = next(iter(identities)) if len(identities) == 1 else None
+            streams[(account, group)] = stream_rows
+
+    epg_identity_by_id = {row["id"]: row_identity.get(id(row)) for row in catalog}
+    epg_identity_by_tvg = {}
+    for row in catalog:
+        tvg_id = (row.get("tvg_id") or "").strip().casefold()
+        if tvg_id:
+            epg_identity_by_tvg.setdefault(tvg_id, set()).add(row_identity.get(id(row)))
 
     channels = {}
-    for row in Channel.objects.values(
+    channel_rows = list(Channel.objects.values(
         "id", "uuid", "name", "channel_number", "channel_group_id", "tvg_id", "epg_data_id"
-    ):
+    ))
+    for row in channel_rows:
+        tvg_id = (row.get("tvg_id") or "").strip().casefold()
+        identities = epg_identity_by_tvg.get(tvg_id, set())
+        tvg_identity = next(iter(identities)) if len(identities) == 1 else None
+        epg_identity = epg_identity_by_id.get(row["epg_data_id"])
+        epg_conflict = bool(
+            (row["epg_data_id"] is not None and epg_identity is None)
+            or (tvg_id and len(identities) > 1)
+            or (epg_identity and tvg_identity and epg_identity != tvg_identity)
+        )
+        if epg_identity is None and tvg_identity is not None:
+            epg_identity = tvg_identity
         channels[row["id"]] = ChannelInfo(
             id=row["id"],
             uuid=str(row["uuid"]),
@@ -176,6 +243,8 @@ def _read_snapshot(config):
             group_id=row["channel_group_id"],
             tvg_id=row["tvg_id"],
             epg_data_id=row["epg_data_id"],
+            epg_identity=epg_identity,
+            epg_conflict=epg_conflict,
         )
     links = {}
     for channel_id, stream_id in (
@@ -188,9 +257,7 @@ def _read_snapshot(config):
     # catalog includes alternative_names on the patched fork; 0.34.1 omits
     # that field and the native index is not available, so retain its primary
     # display names as exact candidates there.
-    from apps.channels import epg_matching
-
-    catalog, epg_tvg_index = epg_matching.build_epg_matching_catalog()
+    streams = {pool: tuple(StreamInfo(**row) for row in rows) for pool, rows in streams.items()}
     epg_ids = {
         tvg_id: row["id"]
         for tvg_id, row in epg_tvg_index.items()
@@ -234,10 +301,48 @@ def _read_snapshot(config):
         epg_ids=epg_ids,
         epg_name_ids=epg_name_ids,
         ambiguous_epg_names=frozenset(ambiguous_epg_names),
+        fusion_blockers=_fusion_blockers(Channel, tuple(channels)),
+        profile_memberships=_profile_memberships(tuple(channels)),
     )
 
 
-def _apply(run):
+def _profile_memberships(channel_ids):
+    from apps.channels.models import ChannelProfileMembership
+
+    if not channel_ids:
+        return {}
+    memberships = {}
+    for channel_id, profile_id, enabled in ChannelProfileMembership.objects.filter(
+        channel_id__in=channel_ids
+    ).values_list("channel_id", "channel_profile_id", "enabled"):
+        memberships.setdefault(channel_id, {})[profile_id] = enabled
+    return memberships
+
+
+def _fusion_blockers(Channel, channel_ids):
+    """Fail closed for reverse dependencies whose loss isn't explicitly handled."""
+    if not channel_ids:
+        return {}
+    known_blocking = {"Recording", "RecurringRecordingRule", "ChannelOverride"}
+    handled = {"ChannelStream", "ChannelProfileMembership"}
+    blocked = {}
+    for relation in Channel._meta.related_objects:
+        model = relation.related_model
+        if relation.many_to_many or model.__name__ in handled:
+            continue
+        field = relation.field
+        rows = model.objects.filter(**{f"{field.attname}__in": channel_ids})
+        for channel_id in rows.values_list(field.attname, flat=True).distinct():
+            detail = (
+                f"has {model.__name__} dependency"
+                if model.__name__ in known_blocking
+                else f"has unhandled dependent rows in {model.__name__}"
+            )
+            blocked.setdefault(channel_id, []).append(detail)
+    return {channel_id: tuple(reasons) for channel_id, reasons in blocked.items()}
+
+
+def _apply(run, ownership_state=None):
     """Execute a Plan's actions. Returns the final Mapping state, with the
     uuids of channels created here added."""
     from apps.channels.models import (
@@ -250,6 +355,9 @@ def _apply(run):
     )
 
     state = run.state
+    for action in run.actions:
+        if isinstance(action, MergeChannels):
+            _validate_merge(action, ownership_state or state)
     profiles = list(ChannelProfile.objects.all())
     groups = {}
 
@@ -298,10 +406,157 @@ def _apply(run):
                     )
                     for profile in profiles
                 ])
+            # Persist ownership through MappingState UUIDs; no Dispatcharr field is changed.
             state = state.remember(action.pool_id, action.key, str(channel.uuid))
         elif isinstance(action, DeleteChannel):
             Channel.objects.filter(id=action.channel_id).delete()
+        elif isinstance(action, MergeChannels):
+            _merge_channel(action, ownership_state or state)
     return state
+
+
+def _validate_merge(action, ownership_state):
+    """Recheck ownership, identity, links and dependencies under the write lock."""
+    from apps.channels.models import Channel, ChannelStream
+
+    channels = {
+        channel.pk: channel
+        for channel in Channel.objects.select_for_update().filter(
+            pk__in=(action.survivor_id, action.redundant_id)
+        )
+    }
+    survivor = channels.get(action.survivor_id)
+    redundant = channels.get(action.redundant_id)
+    if survivor is None or redundant is None:
+        raise RuntimeError("fusion aborted: one of the channels no longer exists")
+    if str(survivor.uuid) != action.survivor_uuid or str(redundant.uuid) != action.redundant_uuid:
+        raise RuntimeError("fusion aborted: channel identity changed after planning")
+    pool = (ownership_state.pools.get(action.pool_id, {}) if ownership_state else {})
+    owned = {uuid for uuid, _missing in pool.values() if uuid}
+    if action.survivor_uuid not in owned or action.redundant_uuid not in owned:
+        raise RuntimeError("fusion aborted: both channels are not tracked as AutoMap-owned")
+    if survivor.channel_group_id != action.group_id or redundant.channel_group_id != action.group_id:
+        raise RuntimeError("fusion aborted: channels no longer share the planned group")
+
+    from apps.channels import epg_matching
+    catalog, _tvg_index = epg_matching.build_epg_matching_catalog()
+    identities = _epg_catalog_row_identities(epg_matching, catalog)
+
+    def channel_identity(channel):
+        assigned = identities.get(channel.epg_data_id)
+        tvg_id = (channel.tvg_id or "").strip().casefold()
+        candidates = {
+            identities.get(row["id"])
+            for row in catalog
+            if (row.get("tvg_id") or "").strip().casefold() == tvg_id and tvg_id
+        }
+        if channel.epg_data_id is not None and assigned is None:
+            return None, True
+        if tvg_id and len(candidates) > 1:
+            return None, True
+        by_tvg = next(iter(candidates)) if candidates else None
+        if assigned is not None and by_tvg is not None and assigned != by_tvg:
+            return None, True
+        return assigned or by_tvg, False
+
+    for channel in (survivor, redundant):
+        identity, conflict = channel_identity(channel)
+        if conflict or identity != action.epg_identity:
+            raise RuntimeError("fusion aborted: EPG identity is missing, ambiguous or contradictory")
+
+    blocked = _fusion_blockers(Channel, (redundant.pk,)).get(redundant.pk, ())
+    if blocked:
+        raise RuntimeError("fusion aborted: " + "; ".join(blocked))
+    links = set(ChannelStream.objects.filter(channel=redundant).values_list("stream_id", flat=True))
+    if not links.issubset(action.stream_ids):
+        raise RuntimeError("fusion aborted: redundant channel has unplanned stream associations")
+
+    from apps.channels.models import ChannelProfileMembership
+    survivor_profiles = dict(ChannelProfileMembership.objects.filter(
+        channel=survivor
+    ).values_list("channel_profile_id", "enabled"))
+    redundant_profiles = dict(ChannelProfileMembership.objects.filter(
+        channel=redundant
+    ).values_list("channel_profile_id", "enabled"))
+    if any(
+        survivor_profiles[profile] != enabled
+        for profile, enabled in redundant_profiles.items()
+        if profile in survivor_profiles
+    ):
+        raise RuntimeError("fusion aborted: profile membership states conflict")
+
+
+def _epg_catalog_row_identities(epg_matching, catalog):
+    identity_builder = getattr(epg_matching, "_epg_identity_map", None)
+    if identity_builder:
+        by_object = identity_builder(catalog)
+        return {row["id"]: by_object.get(id(row)) for row in catalog}
+    return {
+        row["id"]: (
+            ("tvg_id", row["tvg_id"].strip().casefold())
+            if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
+            else ("id", row["id"])
+        )
+        for row in catalog
+    }
+
+
+def _merge_channel(action, ownership_state):
+    from apps.channels.models import Channel, ChannelProfileMembership, ChannelStream
+
+    # Repeat immediately before each delete so a later action cannot make a
+    # previously checked candidate unsafe within the same run.
+    _validate_merge(action, ownership_state)
+    survivor = Channel.objects.get(pk=action.survivor_id)
+    redundant = Channel.objects.get(pk=action.redundant_id)
+    existing_streams = set(ChannelStream.objects.filter(
+        channel=survivor
+    ).values_list("stream_id", flat=True))
+    for stream_id in ChannelStream.objects.filter(channel=redundant).values_list(
+        "stream_id", flat=True
+    ):
+        if stream_id not in existing_streams:
+            ChannelStream.objects.create(
+                channel=survivor, stream_id=stream_id,
+                order=action.stream_ids.index(stream_id),
+            )
+    for membership in ChannelProfileMembership.objects.filter(channel=redundant):
+        current = ChannelProfileMembership.objects.filter(
+            channel=survivor, channel_profile_id=membership.channel_profile_id
+        ).first()
+        if current:
+            if current.enabled != membership.enabled:
+                raise RuntimeError("fusion aborted: profile membership changed after planning")
+            membership.delete()
+        else:
+            # QuerySet.update avoids post_save receivers that auto-provision
+            # profile memberships for a channel and could race this transfer.
+            ChannelProfileMembership.objects.filter(pk=membership.pk).update(
+                channel_id=survivor.pk
+            )
+    redundant.delete()
+
+
+def _read_optional_bytes(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_optional_bytes(path, contents):
+    try:
+        if contents is None:
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        temporary = path + ".restore"
+        with open(temporary, "wb") as handle:
+            handle.write(contents)
+        os.replace(temporary, path)
+    except Exception:
+        logger.exception("automap-channelarr: failed to restore mapping state after a rolled-back fusion")
 
 
 def _sync_streams(channel, stream_ids):
@@ -423,6 +678,17 @@ class Plugin:
                 "normalized name, avoiding accidental channel merges caused by "
                 "incorrect TVG-IDs."
             ),
+        },
+        {
+            "id": "grouping_mode",
+            "label": "Channel grouping mode",
+            "type": "select",
+            "default": "original",
+            "options": [
+                {"value": "original", "label": "Original"},
+                {"value": "name", "label": "Normalized name"},
+                {"value": "epg_identity_name", "label": "EPG identity + name"},
+            ],
         },
         {
             "id": "extra_tokens",

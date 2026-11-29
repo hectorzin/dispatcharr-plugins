@@ -22,6 +22,7 @@ class MappingState:
     # pool_id -> {key: (uuid, missing_since_iso_or_None)}
     pools: dict = field(default_factory=dict)
     event_repack_date: str | None = None
+    consolidated_uuids: frozenset = frozenset()
 
     # --- queries ---------------------------------------------------------
 
@@ -34,6 +35,9 @@ class MappingState:
         return frozenset(
             uuid for pool in self.pools.values() for uuid, _m in pool.values() if uuid
         )
+
+    def preserves_channel_config(self, uuid):
+        return uuid in self.consolidated_uuids
 
     def remembered_keys(self, pool_id):
         return tuple(self.pools.get(pool_id, {}))
@@ -85,10 +89,20 @@ class MappingState:
 
     def prune_to(self, pool_ids):
         """Drop every pool whose rule is gone from the config."""
-        return replace(self, pools={p: v for p, v in self.pools.items() if p in pool_ids})
+        pools = {p: v for p, v in self.pools.items() if p in pool_ids}
+        live_uuids = {
+            uuid for pool in pools.values() for uuid, _missing in pool.values() if uuid
+        }
+        return replace(
+            self, pools=pools,
+            consolidated_uuids=self.consolidated_uuids & live_uuids,
+        )
 
     def mark_repacked(self, today):
         return replace(self, event_repack_date=today.isoformat())
+
+    def mark_consolidated(self, uuid):
+        return replace(self, consolidated_uuids=self.consolidated_uuids | {uuid})
 
     def _with(self, pool_id, key, entry):
         pools = dict(self.pools)
@@ -109,6 +123,8 @@ class MappingState:
         }
         if self.event_repack_date is not None:
             data["event_repack_date"] = self.event_repack_date
+        if self.consolidated_uuids:
+            data["consolidated_uuids"] = sorted(self.consolidated_uuids)
         return data
 
     @classmethod
@@ -125,7 +141,14 @@ class MappingState:
                 if isinstance(info, dict)
             }
         repack = data.get("event_repack_date")
-        return cls(pools=pools, event_repack_date=repack if isinstance(repack, str) else None)
+        consolidated = data.get("consolidated_uuids", ())
+        if not isinstance(consolidated, (list, tuple, set, frozenset)):
+            consolidated = ()
+        return cls(
+            pools=pools,
+            event_repack_date=repack if isinstance(repack, str) else None,
+            consolidated_uuids=frozenset(str(uuid) for uuid in consolidated),
+        )
 
 
 def load_state(path):
@@ -140,7 +163,7 @@ def load_state(path):
     return MappingState()
 
 
-def save_state(path, state):
+def save_state(path, state, strict=False):
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -148,3 +171,5 @@ def save_state(path, state):
         os.replace(tmp, path)
     except Exception as e:
         logger.warning(f"automap-channelarr: could not write state file {path}: {e}")
+        if strict:
+            raise

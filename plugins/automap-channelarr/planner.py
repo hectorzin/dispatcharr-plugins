@@ -24,6 +24,8 @@ class ChannelInfo:
     group_id: int | None = None
     tvg_id: str | None = None
     epg_data_id: int | None = None
+    epg_identity: object | None = None
+    epg_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,8 @@ class Snapshot:
     epg_ids: dict = field(default_factory=dict)  # tvg_id -> EPGData id
     epg_name_ids: dict = field(default_factory=dict)  # exact display name -> EPGData id or None if ambiguous
     ambiguous_epg_names: frozenset = frozenset()
+    fusion_blockers: dict = field(default_factory=dict)  # channel id -> safety reason(s)
+    profile_memberships: dict = field(default_factory=dict)  # channel id -> {profile id: enabled}
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,21 @@ class DeleteChannel:
 
 
 @dataclass(frozen=True)
+class MergeChannels:
+    pool_id: str
+    entry_key: str
+    epg_identity: object
+    survivor_id: int
+    survivor_uuid: str
+    survivor_number: float
+    redundant_id: int
+    redundant_uuid: str
+    redundant_number: float
+    group_id: int
+    stream_ids: tuple
+
+
+@dataclass(frozen=True)
 class Plan:
     actions: tuple
     state: object  # MappingState after the run, minus created channels' uuids
@@ -98,7 +117,7 @@ class Plan:
 
     @property
     def deleted(self):
-        return sum(1 for a in self.actions if isinstance(a, DeleteChannel))
+        return sum(1 for a in self.actions if isinstance(a, (DeleteChannel, MergeChannels)))
 
 
 def describe(action):
@@ -115,6 +134,12 @@ def describe(action):
         return (
             f"create '{action.name}' at #{action.number:g} "
             f"with {len(action.stream_ids)} stream(s) in group '{action.group_name}'"
+        )
+    if isinstance(action, MergeChannels):
+        return (
+            f"merge channel #{_format_number(action.redundant_number)} (id {action.redundant_id}) "
+            f"into #{_format_number(action.survivor_number)} (id {action.survivor_id}); "
+            f"EPG identity {action.epg_identity!r}; streams {action.stream_ids}"
         )
     return f"delete '{action.name}' (#{action.number:g}), {action.reason}"
 
@@ -156,10 +181,18 @@ def plan(config, snapshot, state, now_local):
     pools = _pool_streams(config, snapshot, warnings)
     _build_entries(pools, config, now_local, warnings)
     _claim_channels(pools, config, snapshot, state, warnings)
-    state, deletions = _plan_deletions(pools, config, snapshot, state, now, warnings)
+    fusions, protected_ids = _plan_fusions(pools, config, snapshot, state, warnings)
+    state = _reassign_fusion_state(state, fusions)
+    state, deletions = _plan_deletions(
+        pools, config, snapshot, state, now, warnings, protected_ids
+    )
     repack = bool(config.event_rules) and state.repack_due(today)
     creates = _assign_numbers(pools, snapshot, deletions, repack, warnings)
-    actions, state, summary = _plan_actions(pools, snapshot, state, creates, deletions)
+    fusion_survivor_ids = {action.survivor_id for action in fusions}
+    actions, state, summary = _plan_actions(
+        pools, snapshot, state, creates, deletions, fusion_survivor_ids
+    )
+    actions.extend(fusions)
     if repack:
         state = state.mark_repacked(today)
     return Plan(
@@ -242,7 +275,7 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                     if channel_id not in claimed:
                         linked.append(snapshot.channels[channel_id])
             if linked:
-                channel = min(linked, key=lambda c: (c.number, c.id))
+                channel = min(linked, key=lambda c: (c.number is None, c.number or 0, c.id))
                 spread = len({c.id for c in linked})
                 if spread > 1:
                     warnings.append(
@@ -279,7 +312,7 @@ def _claim_channels(pools, config, snapshot, state, warnings):
     return claimed
 
 
-def _plan_deletions(pools, config, snapshot, state, now, warnings):
+def _plan_deletions(pools, config, snapshot, state, now, warnings, protected_ids=frozenset()):
     """Orphans (remembered keys gone from the provider) and stale events.
     Returns (state, [(pool_id, key, ChannelInfo, reason)])."""
     channel_by_uuid = {c.uuid: c for c in snapshot.channels.values()}
@@ -303,6 +336,10 @@ def _plan_deletions(pools, config, snapshot, state, now, warnings):
                 # Gone, or still mapped under another key (e.g. after a
                 # normalization change): never delete, just forget.
                 state = state.forget(pool_id, key)
+                continue
+            if channel.id in protected_ids:
+                # A blocked identity duplicate must not be removed later by
+                # the ordinary orphan grace cleanup.
                 continue
             if pool.is_event:
                 # Event streams never come back; no grace period.
@@ -336,6 +373,136 @@ def _plan_deletions(pools, config, snapshot, state, now, warnings):
             else:
                 state = state.forget(pool.pool_id, key)
     return state, deletions
+
+
+def _plan_fusions(pools, config, snapshot, state, warnings):
+    """Consolidate only duplicate channels owned in this exact mapping pool."""
+    fusions = []
+    protected = set()
+    if config.grouping_mode != "epg_identity_name":
+        return fusions, protected
+
+    for pool in pools:
+        target_id = snapshot.group_ids.get(pool.target_name)
+        if target_id is None or pool.is_event:
+            continue
+        prior = state.pools.get(pool.pool_id, {})
+        owner_by_uuid = {uuid: key for key, (uuid, _missing) in prior.items() if uuid}
+        for key in pool.active:
+            entry = pool.entries[key]
+            if not entry.epg_identity:
+                continue
+            expected_stream_ids = tuple(stream.id for stream in entry.streams)
+            candidates = [
+                channel for channel in snapshot.channels.values()
+                if channel.group_id == target_id
+                and (
+                    channel.epg_identity == entry.epg_identity
+                    or channel.epg_conflict
+                    or bool(set(snapshot.links.get(channel.id, ())) & set(expected_stream_ids))
+                )
+            ]
+            compatible = [
+                channel for channel in candidates
+                if channel.uuid in owner_by_uuid
+                and channel.epg_identity == entry.epg_identity
+                and not channel.epg_conflict
+            ]
+            if len(compatible) < 2:
+                for channel in candidates:
+                    if channel.uuid not in owner_by_uuid:
+                        reason = "channel is not tracked as AutoMap-owned in this mapping pool"
+                    elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
+                        reason = "channel TVG-ID and EPG association conflict or differ from this identity"
+                    else:
+                        continue
+                    survivor = compatible[0] if compatible else None
+                    warnings.append(_fusion_message(
+                        "BLOCKED", entry, channel, survivor, snapshot, reason
+                    ))
+                    if channel.uuid in owner_by_uuid:
+                        protected.add(channel.id)
+                continue
+
+            compatible.sort(
+                key=lambda channel: (channel.number is None, channel.number or 0, channel.id)
+            )
+            survivor = compatible[0]
+            # Apply the normal channel update to the deterministic survivor.
+            pool.channels[key] = survivor
+            for channel in candidates:
+                if channel.uuid not in owner_by_uuid:
+                    warnings.append(_fusion_message(
+                        "BLOCKED", entry, channel, survivor, snapshot,
+                        "channel is not tracked as AutoMap-owned in this mapping pool",
+                    ))
+                elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
+                    warnings.append(_fusion_message(
+                        "BLOCKED", entry, channel, survivor, snapshot,
+                        "channel TVG-ID and EPG association conflict or differ from this identity",
+                    ))
+                    protected.add(channel.id)
+            for redundant in compatible[1:]:
+                reasons = list(snapshot.fusion_blockers.get(redundant.id, ()))
+                if redundant.id == survivor.id:
+                    reasons.append("same channel")
+                redundant_links = set(snapshot.links.get(redundant.id, ()))
+                if not redundant_links.issubset(expected_stream_ids):
+                    extra = sorted(redundant_links - set(expected_stream_ids))
+                    reasons.append(f"has stream associations outside this identity/quality plan: {extra}")
+                survivor_profiles = snapshot.profile_memberships.get(survivor.id, {})
+                redundant_profiles = snapshot.profile_memberships.get(redundant.id, {})
+                for profile_id in survivor_profiles.keys() & redundant_profiles.keys():
+                    if survivor_profiles[profile_id] != redundant_profiles[profile_id]:
+                        reasons.append(f"profile {profile_id} has conflicting enabled states")
+                if reasons:
+                    warnings.append(_fusion_message(
+                        "BLOCKED", entry, redundant, survivor, snapshot, "; ".join(reasons)
+                    ))
+                    protected.add(redundant.id)
+                    continue
+                fusions.append(MergeChannels(
+                    pool_id=pool.pool_id,
+                    entry_key=key,
+                    epg_identity=entry.epg_identity,
+                    survivor_id=survivor.id,
+                    survivor_uuid=survivor.uuid,
+                    survivor_number=survivor.number,
+                    redundant_id=redundant.id,
+                    redundant_uuid=redundant.uuid,
+                    redundant_number=redundant.number,
+                    group_id=target_id,
+                    stream_ids=expected_stream_ids,
+                ))
+                protected.add(redundant.id)
+    return fusions, protected
+
+
+def _fusion_message(status, entry, channel, survivor, snapshot, reason):
+    links = snapshot.links.get(channel.id, ())
+    target = (
+        f"survivor #{_format_number(survivor.number)} id {survivor.id}"
+        if survivor else "no compatible survivor"
+    )
+    return (
+        f"fusion {status}: channel #{_format_number(channel.number)} id {channel.id} -> {target}; "
+        f"EPG identity {entry.epg_identity!r}; streams {tuple(links)}; "
+        f"reason: {reason}"
+    )
+
+
+def _format_number(number):
+    return f"{number:g}" if number is not None else "unassigned"
+
+
+def _reassign_fusion_state(state, fusions):
+    for fusion in fusions:
+        pool = state.pools.get(fusion.pool_id, {})
+        state = state.mark_consolidated(fusion.survivor_uuid)
+        for key, (uuid, _missing) in tuple(pool.items()):
+            if uuid == fusion.redundant_uuid:
+                state = state.remember(fusion.pool_id, key, fusion.survivor_uuid)
+    return state
 
 
 def _assign_numbers(pools, snapshot, deletions, repack, warnings):
@@ -410,7 +577,7 @@ def _link_changes(existing_ids, wanted_ids):
     return changes
 
 
-def _plan_actions(pools, snapshot, state, creates, deletions):
+def _plan_actions(pools, snapshot, state, creates, deletions, fusion_survivor_ids=frozenset()):
     actions = []
     summary = []
     created_groups = set()
@@ -429,9 +596,13 @@ def _plan_actions(pools, snapshot, state, creates, deletions):
             state = state.remember(pool_id, key, channel.uuid)
             fields = {}
             tvg_id = entry.streams[0].tvg_id
-            if tvg_id:
-                if channel.tvg_id != tvg_id:
-                    fields["tvg_id"] = tvg_id
+            if (
+                channel.id not in fusion_survivor_ids
+                and not state.preserves_channel_config(channel.uuid)
+                and tvg_id
+                and channel.tvg_id != tvg_id
+            ):
+                fields["tvg_id"] = tvg_id
             epg_id = _suggest_epg_id(entry.name, tvg_id or channel.tvg_id, snapshot)
             if channel.epg_data_id is None and epg_id is not None:
                 fields["epg_data"] = epg_id

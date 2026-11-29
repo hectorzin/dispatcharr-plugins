@@ -58,6 +58,23 @@ def grouped(streams, name_only_marker=...):
 
 
 class GroupingModeTests(unittest.TestCase):
+    def test_epg_identity_groups_different_names_and_equivalent_ids(self):
+        items = build_channel_entries((
+            StreamInfo(1, "DAZN MOTO", "movistarplus.dazmot", epg_identity=("equiv", "a")),
+            StreamInfo(2, "DAZN MOTO GP FULL", "clone-id", epg_identity=("equiv", "a")),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 1)
+        self.assertEqual({s.id for s in items[0].streams}, {1, 2})
+
+    def test_epg_identity_fallback_and_conflict_are_separate(self):
+        items = build_channel_entries((
+            StreamInfo(1, "Same HD", "id-a", epg_identity=("id", "a")),
+            StreamInfo(2, "Same HD", "id-b", epg_identity=("id", "b")),
+            StreamInfo(3, "No EPG HD"),
+            StreamInfo(4, "No EPG"),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 3)
+
     def test_legacy_config_without_option_defaults_to_original_mode(self):
         self.assertFalse(make_config().group_by_normalized_name)
 

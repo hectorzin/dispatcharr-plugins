@@ -19,6 +19,7 @@ class StreamInfo:
     tvg_id: str | None = None
     m3u_account_id: int | None = None
     logo_url: str | None = None
+    epg_identity: object | None = None
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class Entry:
     name_keys: tuple  # names an existing channel may be claimed by
     streams: tuple  # StreamInfo in failover order, after the quality cap
     start_dt: datetime | None = None  # events only
+    epg_identity: object | None = None
 
 
 # ISO 3166-1 alpha-2 and alpha-3 codes. Only these count as country prefixes
@@ -104,7 +106,9 @@ def build_channel_entries(streams, config):
     that share a tvg-id unless name-only grouping is enabled, in provider
     order of first appearance."""
     named = [(stream, clean_display_name(stream.name, config.token_re)) for stream in streams]
-    if config.group_by_normalized_name:
+    if config.grouping_mode == "epg_identity_name":
+        return _build_epg_identity_entries(named, config)
+    if config.group_by_normalized_name or config.grouping_mode == "name":
         grouping_keys = [
             _normalize_name_only_stream_key(stream, cleaned, config.token_re)
             for stream, cleaned in named
@@ -138,6 +142,42 @@ def build_channel_entries(streams, config):
             name=pick_display_name(variants[key]),
             name_keys=tuple(name_keys[key]),
             streams=order_streams(members[key], config.cap_rank),
+        )
+        for key in order
+    )
+
+
+def _build_epg_identity_entries(named, config):
+    """Use a confirmed EPG identity; exact normalized names are fallback only
+    for streams without a confirmed identity. Conflicting identities never merge."""
+    identities_by_name = {}
+    for stream, cleaned in named:
+        identity = getattr(stream, "epg_identity", None)
+        if identity:
+            identities_by_name.setdefault(normalize_name_only_key(cleaned), set()).add(identity)
+    records = []
+    for stream, cleaned in named:
+        name_key = normalize_name_only_key(cleaned)
+        identity = getattr(stream, "epg_identity", None)
+        related = identities_by_name.get(name_key, set())
+        if identity:
+            key = ("epg", identity)
+        else:
+            key = ("name", name_key)
+        records.append((stream, cleaned, key, name_key))
+    order, members, variants, name_keys = [], {}, {}, {}
+    for stream, cleaned, key, name_key in records:
+        if key not in members:
+            order.append(key); members[key], variants[key], name_keys[key] = [], [], []
+        members[key].append(stream); variants[key].append(cleaned)
+        if name_key not in name_keys[key]: name_keys[key].append(name_key)
+    return tuple(
+        Entry(
+            key=repr(key),
+            name=pick_display_name(variants[key]),
+            name_keys=tuple(name_keys[key]),
+            streams=order_streams(members[key], config.cap_rank),
+            epg_identity=key[1] if key[0] == "epg" else None,
         )
         for key in order
     )
