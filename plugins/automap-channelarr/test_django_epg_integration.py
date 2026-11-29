@@ -263,7 +263,9 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             state_after = state_path.read_bytes()
         output = "\n".join(captured.output)
         self.assertEqual(result["status"], "success", result)
-        self.assertIn("no single EPG identity", output)
+        self.assertIn("protected channel #1", output)
+        self.assertIn("'mlaliga.es'", output)
+        self.assertIn("'other.laliga'", output)
         self.assertNotIn("would update 'M+ LaLigaTV' (#1)", output)
         self.assertNotIn("would update 'M+ LaLigaTV Extra' (#1)", output)
         self.assertNotIn("would merge channel #2", output)
@@ -576,7 +578,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         )
         with tempfile.TemporaryDirectory(prefix="automap-assignment-only-") as data_dir:
             save_state(str(Path(data_dir) / "state.json"), state)
-            with self.assertLogs("automap-assignment-only-test", level="WARNING") as captured:
+            with self.assertLogs("automap-assignment-only-test", level="INFO") as captured:
                 result = Plugin().run("run_now", {}, {
                     "logger": logging.getLogger("automap-assignment-only-test"),
                     "settings": {
@@ -586,7 +588,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                     "data_dir": data_dir,
                 })
         self.assertEqual(result["status"], "success", result)
-        self.assertIn("EPG association alone does not prove", "\n".join(captured.output))
+        self.assertNotIn("fusion BLOCKED", "\n".join(captured.output))
         self.assertEqual(set(Channel.objects.filter(channel_group=group).values_list("pk", flat=True)),
                          {first_channel.pk, second_channel.pk})
         self.assertFalse(ChannelStream.objects.filter(stream__in=(first, second), channel_id=second_channel.pk).exists())

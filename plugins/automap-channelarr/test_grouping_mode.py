@@ -24,6 +24,7 @@ from automap_channelarr.planner import (  # noqa: E402
     ChannelInfo,
     CreateChannel,
     DeleteChannel,
+    MergeChannels,
     Snapshot,
     UpdateChannel,
     plan,
@@ -106,6 +107,69 @@ class GroupingModeTests(unittest.TestCase):
         ), make_config(grouping_mode="epg_identity_name"))
         self.assertEqual(len(items), 3)
         self.assertEqual({stream.id for entry in items for stream in entry.streams}, {1, 2, 3, 4})
+
+    def test_conflict_warning_count_does_not_scale_with_independent_pool_identities(self):
+        config = make_config(grouping_mode="epg_identity_name")
+        pool_id = config.rules[0].pool_id
+        conflict_streams = (
+            StreamInfo(1, "Protected Group HD", "xml-a", epg_identity=("id", "a")),
+            StreamInfo(2, "Protected Group", "xml-b", epg_identity=("id", "b")),
+        )
+
+        def make_plan(independent_count):
+            streams = list(conflict_streams)
+            channels = {
+                1: ChannelInfo(
+                    1, "protected-uuid", "Protected Group", 1,
+                    group_id=7, tvg_id="xml-a", epg_identity=("id", "a"),
+                    epg_tvg_identity=("id", "a"),
+                ),
+            }
+            links = {1: (1, 2)}
+            state = MappingState().remember(pool_id, "old-protected", "protected-uuid")
+            next_stream_id = 3
+            for index in range(independent_count):
+                identity = ("id", f"independent-{index}")
+                channel_id = index + 2
+                stream_id = next_stream_id
+                next_stream_id += 1
+                name = f"Independent Channel {index}"
+                streams.append(StreamInfo(
+                    stream_id, name, f"xml-independent-{index}",
+                    epg_identity=identity,
+                ))
+                uuid = f"independent-uuid-{index}"
+                channels[channel_id] = ChannelInfo(
+                    channel_id, uuid, name, channel_id,
+                    group_id=7, tvg_id=f"xml-independent-{index}",
+                    epg_identity=identity, epg_tvg_identity=identity,
+                )
+                links[channel_id] = (stream_id,)
+                state = state.remember(pool_id, f"old-independent-{index}", uuid)
+            snapshot = Snapshot(
+                streams={(None, "Source"): tuple(streams)},
+                group_ids={"Source": 7}, channels=channels, links=links,
+            )
+            return plan(config, snapshot, state, datetime.now(timezone.utc))
+
+        baseline = make_plan(0)
+        expanded = make_plan(40)
+        protected_warnings = lambda result: [
+            warning for warning in result.warnings
+            if warning.startswith("fusion BLOCKED:") and "channel #1 id 1" in warning
+        ]
+        self.assertEqual(len(protected_warnings(baseline)), 1)
+        self.assertEqual(len(protected_warnings(expanded)), 1)
+        self.assertEqual(sum(w.startswith("fusion BLOCKED:") for w in expanded.warnings), 1)
+        self.assertFalse(any(
+            isinstance(action, UpdateChannel) and action.channel_id == 1
+            for action in expanded.actions
+        ))
+        self.assertFalse(any(
+            isinstance(action, MergeChannels)
+            and 1 in {action.survivor_id, action.redundant_id}
+            for action in expanded.actions
+        ))
 
     def test_legacy_config_without_option_defaults_to_original_mode(self):
         self.assertFalse(make_config().group_by_normalized_name)
