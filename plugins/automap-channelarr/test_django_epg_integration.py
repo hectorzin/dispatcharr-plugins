@@ -135,7 +135,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             channels[entry_name] = channel
             expected_streams[channel.pk] = (
                 {stream.pk for stream in created_streams}
-                if entry_name != "Shared Name" else {stream.pk for stream in created_streams}
+                if entry_name != "Shared Name" else {created_streams[0].pk}
             )
             initial_links.setdefault(channel.pk, set()).add(created_streams[0].pk)
             state = state.remember(pool_id, f"old:{entry_name}", str(channel.uuid))
@@ -183,13 +183,94 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             ).values_list("stream_id", flat=True))))
         self.assertEqual(len(expected_streams[channels["LA 1"].pk]), 14)
         self.assertEqual(len(expected_streams[channels["LA 2"].pk]), 7)
-        self.assertEqual(len(expected_streams[channels["Shared Name"].pk]), 3)
+        self.assertEqual(len(fixture_names["Shared Name"]), 3)
         channels["Shared Name"].refresh_from_db()
         self.assertIsNone(channels["Shared Name"].epg_data_id)
         self.assertEqual(channels["Shared Name"].tvg_id, "news.one")
         channels["Shared Name conflicting"].refresh_from_db()
         self.assertEqual(channels["Shared Name conflicting"].epg_data_id,
                          EPGData.objects.get(tvg_id="news.two").id)
+
+    def test_conflicting_42_stream_group_blocks_cross_entry_fusion_and_stream_update(self):
+        account = M3UAccount.objects.create(name="Conflicting 42 stream account")
+        group = ChannelGroup.objects.create(name="Conflicting 42 stream source")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        epg_primary = EPGData.objects.create(
+            epg_source=self.source, tvg_id="mlaliga.es", name="M+ LaLigaTV",
+        )
+        EPGData.objects.create(
+            epg_source=self.source, tvg_id="other.laliga", name="M+ LaLigaTV",
+        )
+        conflicting_streams = []
+        for index in range(42):
+            if index < 6:
+                tvg_id = "mlaliga.es"
+            elif index < 12:
+                tvg_id = "other.laliga"
+            else:
+                tvg_id = f"unknown.laliga.{index}"
+            conflicting_streams.append(Stream.objects.create(
+                name="M+ LaLigaTV", tvg_id=tvg_id, m3u_account=account,
+                channel_group=group,
+                url=f"http://example.invalid/laliga-conflict/{index}",
+            ))
+        identity_streams = [Stream.objects.create(
+            name="M+ LaLigaTV Extra", tvg_id="mlaliga.es", m3u_account=account,
+            channel_group=group,
+            url=f"http://example.invalid/laliga-extra/{index}",
+        ) for index in range(7)]
+        conflict_channel = Channel.objects.create(
+            channel_number=1, name="M+ LaLigaTV", tvg_id="mlaliga.es",
+            epg_data=epg_primary, channel_group=group, user_level=0,
+        )
+        identity_channel = Channel.objects.create(
+            channel_number=2, name="M+ LaLigaTV Extra", tvg_id="mlaliga.es",
+            epg_data=epg_primary, channel_group=group, user_level=0,
+        )
+        ChannelStream.objects.bulk_create([
+            ChannelStream(channel=conflict_channel, stream=stream, order=index)
+            for index, stream in enumerate(conflicting_streams)
+        ] + [
+            ChannelStream(channel=identity_channel, stream=stream, order=index)
+            for index, stream in enumerate(identity_streams)
+        ])
+        config, errors, _warnings = load_config(
+            {"rules": f"{group.name} = 1", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "legacy-conflict", str(conflict_channel.uuid))
+            .remember(config.rules[0].pool_id, "legacy-extra", str(identity_channel.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-conflict-42-") as data_dir:
+            state_path = Path(data_dir) / "state.json"
+            save_state(str(state_path), state)
+            before = self._fusion_database_state()
+            state_before = state_path.read_bytes()
+            with self.assertLogs("automap-conflict-42-test", level="INFO") as captured:
+                result = Plugin().run("dry_run", {}, {
+                    "logger": logging.getLogger("automap-conflict-42-test"),
+                    "settings": {
+                        "rules": f"{group.name} = 1",
+                        "grouping_mode": "epg_identity_name",
+                    },
+                    "data_dir": data_dir,
+                })
+            state_after = state_path.read_bytes()
+        output = "\n".join(captured.output)
+        self.assertEqual(result["status"], "success", result)
+        self.assertIn("no single EPG identity", output)
+        self.assertNotIn("would update 'M+ LaLigaTV' (#1)", output)
+        self.assertNotIn("would update 'M+ LaLigaTV Extra' (#1)", output)
+        self.assertNotIn("would merge channel #2", output)
+        self.assertEqual(self._fusion_database_state(), before)
+        self.assertEqual(state_after, state_before)
+        self.assertEqual(ChannelStream.objects.filter(channel=conflict_channel).count(), 42)
+        self.assertEqual(ChannelStream.objects.filter(channel=identity_channel).count(), 7)
 
     def test_conflicting_xmltv_equivalence_declarations_do_not_merge(self):
         catalog = [
@@ -391,6 +472,35 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         ).order_by("order").values_list("stream_id", "order"))
         self.assertEqual(links, [(fixture["second"].id, 0), (fixture["first"].id, 1)])
         self.assertEqual(len({stream_id for stream_id, _order in links}), 2)
+
+    def test_multiple_redundant_channels_merge_into_one_survivor_without_losing_streams(self):
+        fixture = self._managed_moto_pair()
+        third_stream = Stream.objects.create(
+            name="DAZN MOTO 4K", tvg_id="movistarplus.dazmot",
+            m3u_account=fixture["account"], channel_group=fixture["group"],
+            url=f"http://example.invalid/{fixture['group'].id}/moto-4k",
+        )
+        third_channel = Channel.objects.create(
+            channel_number=103, name="DAZN MOTO 4K", tvg_id="movistarplus.dazmot",
+            epg_data=EPGData.objects.get(tvg_id="movistarplus.dazmot"),
+            channel_group=fixture["group"], user_level=0,
+        )
+        ChannelStream.objects.create(channel=third_channel, stream=third_stream, order=0)
+        state = load_state(str(fixture["state_path"])).remember(
+            fixture["config"].rules[0].pool_id, "legacy-four-k", str(third_channel.uuid)
+        )
+        save_state(str(fixture["state_path"]), state)
+
+        result = self._run_plugin(fixture)
+
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(Channel.objects.filter(channel_group=fixture["group"]).count(), 1)
+        survivor = Channel.objects.get(pk=fixture["survivor"].pk)
+        stream_ids = list(ChannelStream.objects.filter(channel=survivor).order_by("order").values_list(
+            "stream_id", flat=True
+        ))
+        self.assertEqual(set(stream_ids), {fixture["first"].pk, fixture["second"].pk, third_stream.pk})
+        self.assertEqual(len(stream_ids), len(set(stream_ids)))
 
     def test_fusion_is_blocked_by_recordings_and_recurring_rules(self):
         for dependency in ("recording", "recurring"):

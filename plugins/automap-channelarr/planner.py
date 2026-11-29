@@ -165,6 +165,7 @@ class _Pool:
         self.stale = []
         self.deferred = []
         self.channels = {}  # key -> claimed ChannelInfo or None
+        self.blocked_keys = set()  # entries that must not create around a protected channel
         self.numbers = {}  # key -> number assigned by a repack
 
     @property
@@ -185,7 +186,9 @@ def plan(config, snapshot, state, now_local):
     pools = _pool_streams(config, snapshot, warnings)
     _build_entries(pools, config, now_local, warnings)
     _claim_channels(pools, config, snapshot, state, warnings)
-    fusions, protected_ids = _plan_fusions(pools, config, snapshot, state, warnings)
+    fusions, protected_ids, write_blocked_ids = _plan_fusions(
+        pools, config, snapshot, state, warnings
+    )
     state = _reassign_fusion_state(state, fusions)
     state, deletions = _plan_deletions(
         pools, config, snapshot, state, now, warnings, protected_ids
@@ -194,7 +197,8 @@ def plan(config, snapshot, state, now_local):
     creates = _assign_numbers(pools, snapshot, deletions, repack, warnings)
     fusion_survivor_ids = {action.survivor_id for action in fusions}
     actions, state, summary = _plan_actions(
-        pools, snapshot, state, creates, deletions, fusion_survivor_ids
+        pools, snapshot, state, creates, deletions, fusion_survivor_ids,
+        write_blocked_ids,
     )
     actions.extend(fusions)
     if repack:
@@ -394,21 +398,71 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
     """Consolidate only duplicate channels owned in this exact mapping pool."""
     fusions = []
     protected = set()
+    write_blocked = set()
     if config.grouping_mode != "epg_identity_name":
-        return fusions, protected
+        return fusions, protected, write_blocked
 
+    owners_by_pool = {}
     for pool in pools:
         target_id = snapshot.group_ids.get(pool.target_name)
         if target_id is None or pool.is_event:
             continue
         prior = state.pools.get(pool.pool_id, {})
         owner_by_uuid = {uuid: key for key, (uuid, _missing) in prior.items() if uuid}
+        owners_by_pool[pool.pool_id] = owner_by_uuid
+        # Gather all barriers before planning any fusion, across every pool.
+        # A channel linked to a contradictory name group must not be used as a
+        # survivor by an identity entry in an earlier or later pool.
+        for key in pool.active:
+            entry = pool.entries[key]
+            if entry.epg_conflict:
+                expected = {stream.id for stream in entry.streams}
+                name_keys = set(entry.name_keys)
+                found_blocked_channel = False
+                for channel in snapshot.channels.values():
+                    if channel.group_id != target_id:
+                        continue
+                    linked = set(snapshot.links.get(channel.id, ()))
+                    channel_name_key = normalize_name_only_key(
+                        clean_display_name(channel.name, config.token_re)
+                    )
+                    if not (
+                        linked.intersection(expected)
+                        or channel_name_key in name_keys
+                    ):
+                        continue
+                    write_blocked.add(channel.id)
+                    found_blocked_channel = True
+                    if channel.uuid in owner_by_uuid:
+                        protected.add(channel.id)
+                if found_blocked_channel and pool.channels.get(key) is None:
+                    pool.blocked_keys.add(key)
+                continue
+            if not entry.epg_identity:
+                continue
+            expected = {stream.id for stream in entry.streams}
+            for channel in snapshot.channels.values():
+                if (
+                    channel.group_id == target_id
+                    and channel.epg_conflict
+                    and set(snapshot.links.get(channel.id, ())).intersection(expected)
+                ):
+                    write_blocked.add(channel.id)
+                    if channel.uuid in owner_by_uuid:
+                        protected.add(channel.id)
+
+    for pool in pools:
+        target_id = snapshot.group_ids.get(pool.target_name)
+        if target_id is None or pool.is_event:
+            continue
+        owner_by_uuid = owners_by_pool.get(pool.pool_id, {})
         for key in pool.active:
             entry = pool.entries[key]
             expected_stream_ids = tuple(stream.id for stream in entry.streams)
             if not entry.epg_identity:
                 if entry.epg_conflict:
                     entry_name_keys = set(entry.name_keys)
+                    found_blocked_channel = False
                     for channel in snapshot.channels.values():
                         if channel.group_id != target_id:
                             continue
@@ -418,12 +472,11 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         )
                         if not (
                             linked.intersection(expected_stream_ids)
-                            or (
-                                channel.uuid in owner_by_uuid
-                                and channel_name_key in entry_name_keys
-                            )
+                            or channel_name_key in entry_name_keys
                         ):
                             continue
+                        write_blocked.add(channel.id)
+                        found_blocked_channel = True
                         if channel.uuid in owner_by_uuid:
                             protected.add(channel.id)
                         warnings.append(
@@ -431,6 +484,8 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                             f"no single EPG identity; streams {tuple(linked)}; "
                             "conflicting stream identities keep the normalized-name group intact"
                         )
+                    if found_blocked_channel and pool.channels.get(key) is None:
+                        pool.blocked_keys.add(key)
                 else:
                     # Without a unique EPG identity, old tracked groups can no
                     # longer be safely consolidated. Keep same-name mappings
@@ -454,12 +509,14 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 and (
                     channel.epg_identity == entry.epg_identity
                     or channel.epg_conflict
+                    or channel.id in write_blocked
                     or bool(set(snapshot.links.get(channel.id, ())) & set(expected_stream_ids))
                 )
             ]
             compatible = [
                 channel for channel in candidates
                 if channel.uuid in owner_by_uuid
+                and channel.id not in write_blocked
                 and channel.epg_identity == entry.epg_identity
                 and not channel.epg_conflict
                 and (
@@ -473,6 +530,8 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         reason = "channel is not tracked as AutoMap-owned in this mapping pool"
                     elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
                         reason = "channel TVG-ID and EPG association conflict or differ from this identity"
+                    elif channel.id in write_blocked:
+                        reason = "channel is protected by a conflicting name-group identity elsewhere in this plan"
                     elif (
                         channel.epg_tvg_identity != entry.epg_identity
                         and not (set(snapshot.links.get(channel.id, ())) & set(expected_stream_ids))
@@ -486,6 +545,10 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     ))
                     if channel.uuid in owner_by_uuid:
                         protected.add(channel.id)
+                if pool.channels.get(key) is None and any(
+                    channel.id in write_blocked for channel in candidates
+                ):
+                    pool.blocked_keys.add(key)
                 continue
 
             compatible.sort(
@@ -504,6 +567,12 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     warnings.append(_fusion_message(
                         "BLOCKED", entry, channel, survivor, snapshot,
                         "channel TVG-ID and EPG association conflict or differ from this identity",
+                    ))
+                    protected.add(channel.id)
+                elif channel.id in write_blocked:
+                    warnings.append(_fusion_message(
+                        "BLOCKED", entry, channel, survivor, snapshot,
+                        "channel is protected by a conflicting name-group identity elsewhere in this plan",
                     ))
                     protected.add(channel.id)
             for redundant in compatible[1:]:
@@ -539,7 +608,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     stream_ids=expected_stream_ids,
                 ))
                 protected.add(redundant.id)
-    return fusions, protected
+    return fusions, protected, write_blocked
 
 
 def _fusion_message(status, entry, channel, survivor, snapshot, reason):
@@ -641,7 +710,10 @@ def _link_changes(existing_ids, wanted_ids):
     return changes
 
 
-def _plan_actions(pools, snapshot, state, creates, deletions, fusion_survivor_ids=frozenset()):
+def _plan_actions(
+    pools, snapshot, state, creates, deletions,
+    fusion_survivor_ids=frozenset(), write_blocked_ids=frozenset(),
+):
     actions = []
     summary = []
     created_groups = set()
@@ -658,6 +730,8 @@ def _plan_actions(pools, snapshot, state, creates, deletions, fusion_survivor_id
             if channel is None:
                 continue
             state = state.remember(pool_id, key, channel.uuid)
+            if channel.id in write_blocked_ids:
+                continue
             fields = {}
             tvg_id = entry.streams[0].tvg_id
             if (
@@ -694,6 +768,8 @@ def _plan_actions(pools, snapshot, state, creates, deletions, fusion_survivor_id
 
         for cpool, key, number, _skipped in creates:
             if cpool is not pool:
+                continue
+            if key in pool.blocked_keys:
                 continue
             entry = pool.entries[key]
             primary = entry.streams[0]
