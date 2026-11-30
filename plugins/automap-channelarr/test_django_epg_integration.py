@@ -46,13 +46,10 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         )
         EPGData.objects.create(
             epg_source=self.source, tvg_id="movistarplus.dazmot", name="DAZN MOTO",
-            alternative_names=["DAZN MOTO GP FULL", "Moto GP Live"],
-            equivalent_tvg_ids=["dazn.motogp.full"],
+            alternative_names=["Moto GP Live"],
         )
         EPGData.objects.create(
             epg_source=self.source, tvg_id="dazn.motogp.full", name="DAZN MOTO GP FULL",
-            alternative_names=["DAZN MOTO"],
-            equivalent_tvg_ids=["movistarplus.dazmot"],
         )
         EPGData.objects.create(
             epg_source=self.source, tvg_id="news.one", name="Shared Name",
@@ -61,12 +58,15 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             epg_source=self.source, tvg_id="news.two", name="Shared Name",
         )
 
-    def test_real_xmltv_catalog_builds_equivalent_identity_and_alias_indexes(self):
+    def test_real_xmltv_catalog_keeps_distinct_tvg_identities_and_alias_indexes(self):
         catalog, tvg_index = epg_matching.build_epg_matching_catalog()
-        identities = epg_matching._epg_identity_map(catalog)
+        identities = {
+            id(row): ("tvg_id", row["tvg_id"].strip().casefold())
+            for row in catalog if row.get("tvg_id")
+        }
         moto_rows = [row for row in catalog if row.get("tvg_id", "").startswith(("movistar", "dazn.moto"))]
         self.assertEqual(len(moto_rows), 2)
-        self.assertEqual(identities[id(moto_rows[0])], identities[id(moto_rows[1])])
+        self.assertNotEqual(identities[id(moto_rows[0])], identities[id(moto_rows[1])])
         self.assertEqual(tvg_index["movistarplus.dazmot"]["id"], moto_rows[0]["id"])
 
         exact, ambiguous = epg_matching.build_epg_name_matching_indexes(catalog)
@@ -75,23 +75,22 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.assertIsNone(exact["shared name"])
         self.assertIn("shared name", ambiguous)
 
-    def test_dazn_moto_and_full_names_group_by_native_xmltv_identity(self):
+    def test_different_dazn_tvg_ids_are_not_assumed_equivalent(self):
         catalog, _index = epg_matching.build_epg_matching_catalog()
-        identities = epg_matching._epg_identity_map(catalog)
-        by_tvg_id = {row["tvg_id"]: identities[id(row)] for row in catalog}
         streams = [
             StreamInfo(1, "DAZN MOTO", "movistarplus.dazmot",
-                       epg_identity=by_tvg_id["movistarplus.dazmot"]),
+                       epg_identity=("tvg_id", "movistarplus.dazmot")),
             StreamInfo(2, "DAZN MOTO GP FULL", "dazn.motogp.full",
-                       epg_identity=by_tvg_id["dazn.motogp.full"]),
+                       epg_identity=("tvg_id", "dazn.motogp.full")),
         ]
         config, errors, _warnings = load_config(
             {"rules": "XMLTV = 100", "grouping_mode": "epg_identity_name"}, set(),
         )
         self.assertFalse(errors)
         entries = build_channel_entries(streams, config)
-        self.assertEqual(len(entries), 1)
-        self.assertEqual({item.id for item in entries[0].streams}, {1, 2})
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({frozenset(item.id for item in entry.streams) for entry in entries},
+                         {frozenset({1}), frozenset({2})})
 
     def test_name_groups_survive_partial_and_contradictory_epg_identity_in_real_plugin(self):
         account = M3UAccount.objects.create(name="Name base account")
@@ -274,16 +273,6 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.assertEqual(ChannelStream.objects.filter(channel=conflict_channel).count(), 42)
         self.assertEqual(ChannelStream.objects.filter(channel=identity_channel).count(), 7)
 
-    def test_conflicting_xmltv_equivalence_declarations_do_not_merge(self):
-        catalog = [
-            {"id": 101, "tvg_id": "a", "equivalent_tvg_ids": ["b"], "name": "A"},
-            {"id": 102, "tvg_id": "b", "equivalent_tvg_ids": ["c"], "name": "B"},
-            {"id": 103, "tvg_id": "c", "equivalent_tvg_ids": ["b"], "name": "C"},
-        ]
-        identities = epg_matching._epg_identity_map(catalog)
-        self.assertNotEqual(identities[id(catalog[0])], identities[id(catalog[1])])
-        self.assertEqual(identities[id(catalog[1])], identities[id(catalog[2])])
-
     def test_real_plugin_dry_run_preserves_database_and_existing_channel_links(self):
         account = M3UAccount.objects.create(name="Automap Dry Run Account")
         group = ChannelGroup.objects.create(name="Automap Dry Run Source")
@@ -372,7 +361,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             channel_group=group, url=f"http://example.invalid/{group.id}/moto",
         )
         second = Stream.objects.create(
-            name="DAZN MOTO UHD", tvg_id="dazn.motogp.full", m3u_account=account,
+            name="DAZN MOTO UHD", tvg_id="movistarplus.dazmot", m3u_account=account,
             channel_group=group, url=f"http://example.invalid/{group.id}/moto-uhd",
         )
         survivor = Channel.objects.create(
@@ -380,14 +369,14 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             epg_data=epg_by_id["movistarplus.dazmot"], channel_group=group,
             user_level=0,
         )
-        redundant_epg = epg_by_id["dazn.motogp.full"]
+        redundant_epg = epg_by_id["movistarplus.dazmot"]
         if contradictory_epg:
             redundant_epg = EPGData.objects.create(
                 epg_source=self.source, tvg_id="unrelated.epg", name="Unrelated Guide",
             )
         redundant = Channel.objects.create(
             channel_number=102, name="DAZN MOTO GP FULL",
-            tvg_id="dazn.motogp.full", epg_data=redundant_epg,
+            tvg_id="movistarplus.dazmot", epg_data=redundant_epg,
             channel_group=group, user_level=0,
         )
         ChannelStream.objects.create(channel=survivor, stream=second, order=0)
@@ -655,13 +644,13 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
     def test_fusion_dry_run_reports_allowed_and_blocked_without_writes(self):
         fixture = self._managed_moto_pair()
         third_stream = Stream.objects.create(
-            name="DAZN MOTO FULL", tvg_id="dazn.motogp.full",
+            name="DAZN MOTO FULL", tvg_id="movistarplus.dazmot",
             m3u_account=fixture["account"], channel_group=fixture["group"],
             url=f"http://example.invalid/{fixture['group'].id}/moto-full",
         )
         third_channel = Channel.objects.create(
-            channel_number=103, name="DAZN MOTO FULL", tvg_id="dazn.motogp.full",
-            epg_data=EPGData.objects.get(tvg_id="dazn.motogp.full"),
+            channel_number=103, name="DAZN MOTO FULL", tvg_id="movistarplus.dazmot",
+            epg_data=EPGData.objects.get(tvg_id="movistarplus.dazmot"),
             channel_group=fixture["group"], user_level=0,
         )
         ChannelStream.objects.create(channel=third_channel, stream=third_stream, order=0)

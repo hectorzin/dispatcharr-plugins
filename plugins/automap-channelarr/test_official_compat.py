@@ -34,11 +34,8 @@ from automap_channelarr.state import MappingState, save_state  # noqa: E402
 
 class OfficialDispatcharrCompatibilityTests(TestCase):
     def setUp(self):
-        fields = {field.name for field in EPGData._meta.get_fields()}
-        self.assertNotIn("alternative_names", fields)
-        self.assertNotIn("equivalent_tvg_ids", fields)
-        self.assertFalse(hasattr(epg_matching, "_epg_identity_map"))
-        self.assertFalse(hasattr(epg_matching, "build_epg_name_matching_indexes"))
+        # These tests run against official Dispatcharr, whose native catalog
+        # exposes primary EPG names and TVG IDs only.
         self.assertIsNotNone(Plugin())
 
         source = EPGSource.objects.create(

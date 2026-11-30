@@ -59,10 +59,12 @@ def grouped(streams, name_only_marker=...):
 
 
 class GroupingModeTests(unittest.TestCase):
-    def test_epg_identity_groups_different_names_and_equivalent_ids(self):
+    def test_epg_identity_groups_different_names_with_the_same_native_tvg_id(self):
         items = build_channel_entries((
-            StreamInfo(1, "DAZN MOTO", "movistarplus.dazmot", epg_identity=("equiv", "a")),
-            StreamInfo(2, "DAZN MOTO GP FULL", "clone-id", epg_identity=("equiv", "a")),
+            StreamInfo(1, "DAZN MOTO", "movistarplus.dazmot",
+                       epg_identity=("tvg_id", "movistarplus.dazmot")),
+            StreamInfo(2, "DAZN MOTO GP FULL", "movistarplus.dazmot",
+                       epg_identity=("tvg_id", "movistarplus.dazmot")),
         ), make_config(grouping_mode="epg_identity_name"))
         self.assertEqual(len(items), 1)
         self.assertEqual({s.id for s in items[0].streams}, {1, 2})

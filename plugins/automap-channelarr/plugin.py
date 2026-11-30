@@ -162,20 +162,16 @@ def _read_snapshot(config):
     streams = {}
     from apps.channels import epg_matching
     catalog, epg_tvg_index = epg_matching.build_epg_matching_catalog()
-    identity_builder = getattr(epg_matching, "_epg_identity_map", None)
-    if identity_builder:
-        row_identity = identity_builder(catalog)
-    else:
-        # Official Dispatcharr versions without declared-ID equivalence support:
-        # each exact TVG-ID is its own identity; use the public bulk catalog only.
-        row_identity = {
-            id(row): (
-                ("tvg_id", row["tvg_id"].strip().casefold())
-                if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
-                else ("id", row["id"])
-            )
-            for row in catalog
-        }
+    # AutoMap uses only Dispatcharr's native EPG identifiers. Different TVG-IDs
+    # are treated as distinct identities.
+    row_identity = {
+        id(row): (
+            ("tvg_id", row["tvg_id"].strip().casefold())
+            if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
+            else ("id", row["id"])
+        )
+        for row in catalog
+    }
     by_tvg_identity = {}
     name_candidates = {}
     for epg_row in catalog:
@@ -254,10 +250,8 @@ def _read_snapshot(config):
     ):
         links.setdefault(channel_id, []).append(stream_id)
 
-    # Reuse Dispatcharr's native active EPG catalog and exact-name index. The
-    # catalog includes alternative_names on the patched fork; 0.34.1 omits
-    # that field and the native index is not available, so retain its primary
-    # display names as exact candidates there.
+    # Reuse Dispatcharr's native active EPG catalog and exact-name index.
+    # Optional display-name aliases are read when supplied by the host.
     streams = {pool: tuple(StreamInfo(**row) for row in rows) for pool, rows in streams.items()}
     epg_ids = {
         tvg_id: row["id"]
@@ -441,7 +435,7 @@ def _validate_merge(action, ownership_state):
 
     from apps.channels import epg_matching
     catalog, _tvg_index = epg_matching.build_epg_matching_catalog()
-    identities = _epg_catalog_row_identities(epg_matching, catalog)
+    identities = _epg_catalog_row_identities(catalog)
 
     def channel_identity(channel):
         assigned = identities.get(channel.epg_data_id)
@@ -499,11 +493,7 @@ def _validate_merge(action, ownership_state):
         raise RuntimeError("fusion aborted: profile membership states conflict")
 
 
-def _epg_catalog_row_identities(epg_matching, catalog):
-    identity_builder = getattr(epg_matching, "_epg_identity_map", None)
-    if identity_builder:
-        by_object = identity_builder(catalog)
-        return {row["id"]: by_object.get(id(row)) for row in catalog}
+def _epg_catalog_row_identities(catalog):
     return {
         row["id"]: (
             ("tvg_id", row["tvg_id"].strip().casefold())
