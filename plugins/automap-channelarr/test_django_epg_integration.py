@@ -168,7 +168,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                 })
 
         self.assertEqual(result["status"], "success", result)
-        self.assertIn("conflicting stream EPG identities", "\n".join(captured.output))
+        self.assertIn("multiple stream EPG identities are not proven equivalent", "\n".join(captured.output))
         self.assertEqual(set(Channel.objects.filter(channel_group=group).values_list("pk", flat=True)),
                          set(expected_streams))
         for channel_id, stream_ids in expected_streams.items():
@@ -352,7 +352,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                         dry = Plugin().run("dry_run", {}, context)
                     dry_output = "\n".join(captured.output)
                     self.assertEqual(dry["status"], "success", dry)
-                    self.assertIn("contradict", dry_output.casefold())
+                    self.assertIn("not proven equivalent", dry_output.casefold())
                     self.assertEqual(self._fusion_database_state(), before)
                     self.assertEqual((Path(data_dir) / "state.json").read_bytes(), state_before)
 
@@ -371,6 +371,84 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                     self.assertEqual(ChannelStream.objects.filter(
                         stream_id=incorrect.pk
                     ).count(), 1)
+
+    def test_resolved_epg_identity_accepts_unindexed_channel_tvg_aliases(self):
+        cases = (
+            ("Estrenos", "movistarestrenos.es", "mv1"),
+            ("Cine Español", "movistardcine.es", "dcesp"),
+            ("Acción", "movistaraccion.es", "cpacci"),
+            ("Comedia", "movistarcomedia.es", "cpcome"),
+            ("Drama", "moviestardrama.es", "cpcole"),
+            ("Clásicos", "movistarclasicos.es", "mclas"),
+        )
+        for index, (name, channel_tvg_id, epg_tvg_id) in enumerate(cases):
+            with self.subTest(name=name):
+                account = M3UAccount.objects.create(name=f"Alias account {index}")
+                group = ChannelGroup.objects.create(name=f"Alias source {index}")
+                ChannelGroupM3UAccount.objects.create(
+                    channel_group=group, m3u_account=account, enabled=True,
+                    auto_channel_sync=False,
+                )
+                epg = EPGData.objects.create(
+                    epg_source=self.source, tvg_id=epg_tvg_id, name=name,
+                )
+                streams = [Stream.objects.create(
+                    name=f"{name} {quality}", tvg_id=epg_tvg_id,
+                    m3u_account=account, channel_group=group,
+                    url=f"http://example.invalid/epg-alias/{index}/{quality}",
+                ) for quality in ("HD", "UHD")]
+                survivor = Channel.objects.create(
+                    channel_number=100 + index * 10, name=f"{name} keeper",
+                    tvg_id=channel_tvg_id, epg_data=epg,
+                    channel_group=group, user_level=0,
+                )
+                redundant = Channel.objects.create(
+                    channel_number=101 + index * 10, name=name,
+                    tvg_id=channel_tvg_id, epg_data=epg,
+                    channel_group=group, user_level=0,
+                )
+                ChannelStream.objects.create(channel=survivor, stream=streams[0], order=0)
+                ChannelStream.objects.create(channel=redundant, stream=streams[1], order=0)
+                settings = {
+                    "rules": f"{group.name} = {survivor.channel_number}",
+                    "grouping_mode": "epg_identity_name",
+                }
+                pool_id = f"/{group.name}"
+                state = (
+                    MappingState()
+                    .remember(pool_id, "old-primary", str(survivor.uuid))
+                    .remember(pool_id, "old-secondary", str(redundant.uuid))
+                )
+                with tempfile.TemporaryDirectory(prefix="automap-resolved-alias-") as data_dir:
+                    state_path = Path(data_dir) / "state.json"
+                    save_state(str(state_path), state)
+                    context = {
+                        "logger": logging.getLogger(f"automap-resolved-alias-{index}"),
+                        "settings": settings, "data_dir": data_dir,
+                    }
+                    before = self._fusion_database_state()
+                    state_before = state_path.read_bytes()
+                    with self.assertLogs(context["logger"], level="INFO") as captured:
+                        dry = Plugin().run("dry_run", {}, context)
+                    self.assertEqual(dry["status"], "success", dry)
+                    self.assertIn(
+                        f"would merge channel #{redundant.channel_number:g}",
+                        "\n".join(captured.output),
+                    )
+                    self.assertNotIn("fusion BLOCKED", "\n".join(captured.output))
+                    self.assertEqual(self._fusion_database_state(), before)
+                    self.assertEqual(state_path.read_bytes(), state_before)
+
+                    applied = Plugin().run("run_now", {}, context)
+                    self.assertEqual(applied["status"], "success", applied)
+                    self.assertTrue(Channel.objects.filter(
+                        pk=survivor.pk, uuid=survivor.uuid,
+                        channel_number=survivor.channel_number,
+                    ).exists())
+                    self.assertFalse(Channel.objects.filter(pk=redundant.pk).exists())
+                    self.assertEqual(set(ChannelStream.objects.filter(
+                        channel=survivor
+                    ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
 
     def test_real_plugin_dry_run_preserves_database_and_existing_channel_links(self):
         account = M3UAccount.objects.create(name="Automap Dry Run Account")

@@ -542,17 +542,14 @@ def _validate_merge(action, ownership_state):
             return None, True, None
         by_tvg = next(iter(candidates)) if candidates else None
         if identity_tvg_ids:
-            if tvg_id and tvg_id not in identity_tvg_ids:
-                return None, True, by_tvg
-            if assigned_tvg and assigned_tvg not in identity_tvg_ids:
-                return None, True, by_tvg
-            if (tvg_id or assigned_tvg) and (not tvg_id or not assigned_tvg or (
-                tvg_id in identity_tvg_ids and assigned_tvg in identity_tvg_ids
-            )):
-                assigned = action.epg_identity if assigned_tvg else assigned
-                by_tvg = action.epg_identity if tvg_id else by_tvg
-                if assigned_tvg and not tvg_id:
-                    by_tvg = action.epg_identity
+            # Compare resolved identities. A raw channel TVG-ID outside this
+            # proven equivalence set is unknown unless it resolves to a
+            # different catalog identity; string inequality alone is not a
+            # contradiction (many channels carry provider-specific IDs).
+            if assigned_tvg in identity_tvg_ids:
+                assigned = action.epg_identity
+            if tvg_id in identity_tvg_ids:
+                by_tvg = action.epg_identity
         if assigned is not None and by_tvg is not None and assigned != by_tvg:
             return None, True, by_tvg
         return assigned or by_tvg, False, by_tvg
@@ -565,7 +562,9 @@ def _validate_merge(action, ownership_state):
     for channel in (survivor, redundant):
         identity, conflict, tvg_identity = channel_identity(channel)
         if conflict or identity != action.epg_identity:
-            raise RuntimeError("fusion aborted: EPG identity is missing, ambiguous or contradictory")
+            raise RuntimeError(
+                "fusion aborted: EPG identity is missing, ambiguous, inconsistent or not proven equivalent"
+            )
         if (
             tvg_identity != action.epg_identity
             and not (links_by_channel.get(channel.pk, set()) & set(action.stream_ids))
@@ -599,8 +598,8 @@ def _validate_merge(action, ownership_state):
 def _epg_catalog_row_identities(catalog):
     return {
         row["id"]: (
-            ("tvg_id", row["tvg_id"].strip().casefold())
-            if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
+            ("tvg_id", valid_tvg_id(row.get("tvg_id")))
+            if valid_tvg_id(row.get("tvg_id"))
             else ("id", row["id"])
         )
         for row in catalog

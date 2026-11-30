@@ -16,7 +16,7 @@ from .events import build_event_entries
 from .epg_equivalence import is_schedule_identity
 from .names import (
     build_channel_entries, clean_display_name, normalize_key,
-    normalize_name_only_key, valid_tvg_id,
+    normalize_name_only_key,
 )
 
 
@@ -248,7 +248,7 @@ def _build_entries(pools, config, now_local, warnings):
                     {repr(stream.epg_identity) for stream in entry.streams if stream.epg_identity}
                 )
                 warnings.append(
-                    f"'{entry.name}': conflicting stream EPG identities {identities}; "
+                    f"'{entry.name}': multiple stream EPG identities are not proven equivalent {identities}; "
                     "keeping the normalized-name group intact and preserving its existing EPG settings"
                 )
         if not entries:
@@ -465,9 +465,10 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     continue
                 for channel_id in channels_by_stream.get(stream.id, ()):
                     channel = channels_by_id[channel_id]
-                    if channel.group_id == target_id and _channel_conflicts_with_identity(
-                        channel, stream.epg_identity,
-                    ):
+                    if channel.group_id != target_id:
+                        continue
+                    relation = _channel_identity_relation(channel, stream.epg_identity)
+                    if relation != "equivalent":
                         mismatches.append((channel_id, stream.epg_identity))
             if entry.epg_conflict or mismatches:
                 related = channels_linking(expected)
@@ -492,9 +493,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     report_conflict(
                         channel, entry.name, identities,
                         (
-                            "conflicting stream identities in the normalized-name group"
+                            "multiple stream identities are not proven equivalent"
                             if entry.epg_conflict
-                            else "a stream EPG identity contradicts its existing channel"
+                            else "existing channel identity is unknown or not proven equivalent"
                         ),
                     )
                 if related:
@@ -510,14 +511,14 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         protected.add(channel.id)
                     report_conflict(
                         channel, entry.name, {entry.epg_identity},
-                        "channel TVG-ID and EPG association contradict this stream identity",
+                        "channel EPG identity is not resolved as equivalent to this stream",
                     )
 
     for report in conflict_reports.values():
         channel = report["channel"]
         warnings.append(
             f"fusion BLOCKED: protected channel #{_format_number(channel.number)} id {channel.id}; "
-            f"group(s) {sorted(report['groups'])}; conflicting stream EPG identities "
+            f"group(s) {sorted(report['groups'])}; stream EPG identities requiring protection "
             f"{sorted(report['identities'])}; reason(s) {sorted(report['reasons'])}; "
             f"streams {tuple(sorted(links_by_channel.get(channel.id, ())))}"
         )
@@ -599,7 +600,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     if channel.uuid not in owner_by_uuid:
                         reason = "channel is not tracked as AutoMap-owned in this mapping pool"
                     elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
-                        reason = "channel TVG-ID and EPG association conflict or differ from this identity"
+                        reason = "channel identity is not resolved as equivalent to this identity"
                     else:
                         continue
                     survivor = compatible[0] if compatible else None
@@ -625,7 +626,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
                     warnings.append(_fusion_message(
                         "BLOCKED", entry, channel, survivor, snapshot,
-                        "channel TVG-ID and EPG association conflict or differ from this identity",
+                        "channel identity is not resolved as equivalent to this identity",
                     ))
                     protected.add(channel.id)
             for redundant in compatible[1:]:
@@ -677,23 +678,22 @@ def _fusion_message(status, entry, channel, survivor, snapshot, reason):
     )
 
 
-def _channel_conflicts_with_identity(channel, identity):
-    """Treat existing channel EPG metadata as a write barrier, never evidence
-    that unrelated streams should be grouped together."""
+def _channel_identity_relation(channel, identity):
+    """Relate a channel to a stream using the snapshot's resolved identities.
+
+    A raw TVG-ID that differs from the requested identity is not a
+    contradiction. If neither resolved channel identity matches, equivalence
+    is unknown and write planning remains conservative.
+    """
     if channel.epg_conflict:
-        return True
-    if channel.epg_identity is not None and channel.epg_identity != identity:
-        return True
-    if channel.epg_tvg_identity is not None and channel.epg_tvg_identity != identity:
-        return True
-    tvg_id = valid_tvg_id(channel.tvg_id)
-    if not tvg_id:
-        return False
-    if is_schedule_identity(identity):
-        return tvg_id not in set(identity[1])
-    if isinstance(identity, tuple) and len(identity) == 2 and identity[0] == "tvg_id":
-        return tvg_id != identity[1]
-    return False
+        return "unknown"
+    resolved = tuple(
+        value for value in (channel.epg_identity, channel.epg_tvg_identity)
+        if value is not None
+    )
+    if resolved and all(value == identity for value in resolved):
+        return "equivalent"
+    return "unknown"
 
 
 def _format_number(number):

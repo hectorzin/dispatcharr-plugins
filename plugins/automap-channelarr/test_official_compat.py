@@ -215,6 +215,55 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
             {base_stream.pk, top_stream.pk},
         )
 
+    def test_official_fusion_uses_resolved_epg_identity_for_provider_channel_alias(self):
+        account = M3UAccount.objects.create(name="Official alias fusion account")
+        group = ChannelGroup.objects.create(name="Official alias fusion group")
+        streams = [Stream.objects.create(
+            name=f"Sports One {quality}", tvg_id="xmltv.sports",
+            m3u_account=account, channel_group=group,
+            url=f"http://example.invalid/official-alias/{quality}",
+        ) for quality in ("HD", "UHD")]
+        survivor = Channel.objects.create(
+            channel_number=211, name="Sports keeper", tvg_id="provider.sports",
+            epg_data=self.sports, channel_group=group, user_level=0,
+        )
+        redundant = Channel.objects.create(
+            channel_number=212, name="Sports alternate", tvg_id="provider.sports",
+            epg_data=self.sports, channel_group=group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=survivor, stream=streams[0], order=0)
+        ChannelStream.objects.create(channel=redundant, stream=streams[1], order=0)
+        config, errors, _warnings = load_config(
+            {"rules": f"{group.name} = 211", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "old-primary", str(survivor.uuid))
+            .remember(config.rules[0].pool_id, "old-secondary", str(redundant.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-official-provider-alias-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run(
+                "run_now", {},
+                {
+                    "logger": logging.getLogger("automap-official-provider-alias"),
+                    "settings": {
+                        "rules": f"{group.name} = 211",
+                        "grouping_mode": "epg_identity_name",
+                    },
+                    "data_dir": data_dir,
+                },
+            )
+        self.assertEqual(result["status"], "success", result)
+        self.assertTrue(Channel.objects.filter(
+            pk=survivor.pk, uuid=survivor.uuid, channel_number=211,
+        ).exists())
+        self.assertFalse(Channel.objects.filter(pk=redundant.pk).exists())
+        self.assertEqual(set(ChannelStream.objects.filter(
+            channel=survivor,
+        ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
+
 
 class OfficialScheduleEquivalenceIntegrationTests(TestCase):
     @classmethod
@@ -310,8 +359,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         second = self._epg("regional.second")
         self._programs(first)
         self._programs(second, change_index=6)
-        self._stream("Regional Service HD", "regional.first")
-        self._stream("Regional Service 4K", "regional.second")
+        stream_first = self._stream("Regional Service HD", "regional.first")
+        stream_second = self._stream("Regional Service 4K", "regional.second")
 
         snapshot, config = self._snapshot()
         streams = snapshot.streams[(None, self.group.name)]
@@ -320,6 +369,51 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         entries = build_channel_entries(streams, config)
         self.assertEqual(len(entries), 1)
         self.assertTrue(entries[0].epg_conflict)
+
+        first_channel = Channel.objects.create(
+            channel_number=311, name="Regional Service", tvg_id="regional.first",
+            epg_data=first, channel_group=self.group, user_level=0,
+        )
+        second_channel = Channel.objects.create(
+            channel_number=312, name="Regional Service HD", tvg_id="regional.second",
+            epg_data=second, channel_group=self.group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=first_channel, stream=stream_first, order=0)
+        ChannelStream.objects.create(channel=second_channel, stream=stream_second, order=0)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "regional-a", str(first_channel.uuid))
+            .remember(config.rules[0].pool_id, "regional-b", str(second_channel.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-official-regional-conflict-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            context = {
+                "logger": logging.getLogger("automap-official-regional-conflict"),
+                "settings": {
+                    "rules": f"{self.group.name} = 311",
+                    "grouping_mode": "epg_identity_name",
+                },
+                "data_dir": data_dir,
+            }
+            with self.assertLogs(context["logger"], level="INFO") as captured:
+                dry = Plugin().run("dry_run", {}, context)
+            output = "\n".join(captured.output)
+            self.assertEqual(dry["status"], "success", dry)
+            self.assertIn("multiple stream EPG identities are not proven equivalent", output)
+            self.assertNotIn("would update", output)
+            self.assertNotIn("would merge", output)
+
+            applied = Plugin().run("run_now", {}, context)
+        self.assertEqual(applied["status"], "success", applied)
+        self.assertEqual(set(Channel.objects.filter(
+            channel_group=self.group,
+        ).values_list("pk", flat=True)), {first_channel.pk, second_channel.pk})
+        self.assertEqual(set(ChannelStream.objects.filter(
+            channel=first_channel,
+        ).values_list("stream_id", flat=True)), {stream_first.pk})
+        self.assertEqual(set(ChannelStream.objects.filter(
+            channel=second_channel,
+        ).values_list("stream_id", flat=True)), {stream_second.pk})
 
     def test_insufficient_programdata_remains_unknown_and_does_not_merge_ids(self):
         first = self._epg("sparse.first")
