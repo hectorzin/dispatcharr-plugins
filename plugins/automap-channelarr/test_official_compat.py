@@ -6,7 +6,12 @@ import sys
 import tempfile
 import types
 import logging
+import gzip
+import time
+import tracemalloc
 from pathlib import Path
+from datetime import timedelta
+from unittest.mock import patch
 
 import django
 
@@ -19,8 +24,9 @@ from django.test import TestCase  # noqa: E402
 
 from apps.channels import epg_matching  # noqa: E402
 from apps.channels.models import Channel, ChannelGroup, ChannelStream, Stream  # noqa: E402
-from apps.epg.models import EPGData, EPGSource  # noqa: E402
+from apps.epg.models import EPGData, EPGSource, ProgramData  # noqa: E402
 from apps.m3u.models import M3UAccount  # noqa: E402
+from django.utils import timezone  # noqa: E402
 
 _plugin_dir = Path(__file__).parent
 _package = types.ModuleType("automap_channelarr")
@@ -30,6 +36,7 @@ from automap_channelarr.config import load_config  # noqa: E402
 from automap_channelarr.names import build_channel_entries  # noqa: E402
 from automap_channelarr.plugin import Plugin, _read_snapshot  # noqa: E402
 from automap_channelarr.state import MappingState, save_state  # noqa: E402
+from automap_channelarr.epg_equivalence import read_xmltv_schedules  # noqa: E402
 
 
 class OfficialDispatcharrCompatibilityTests(TestCase):
@@ -180,6 +187,622 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
             set(ChannelStream.objects.filter(channel=survivor).values_list("stream_id", flat=True)),
             {base_stream.pk, top_stream.pk},
         )
+
+
+class OfficialScheduleEquivalenceIntegrationTests(TestCase):
+    def setUp(self):
+        self.source = EPGSource.objects.create(
+            name="Official schedule evidence", source_type="xmltv", priority=10,
+            status=EPGSource.STATUS_SUCCESS, updated_at=timezone.now(),
+        )
+        self.account = M3UAccount.objects.create(name="Schedule evidence account")
+        self.group = ChannelGroup.objects.create(name="Schedule evidence group")
+
+    def _epg(self, tvg_id, name="Example Service"):
+        return EPGData.objects.create(
+            epg_source=self.source, tvg_id=tvg_id, name=name,
+        )
+
+    def _programs(self, epg, *, change_index=None, count=14):
+        now = timezone.now()
+        start = now - timedelta(hours=12)
+        programs = []
+        for index in range(count):
+            at = start + timedelta(hours=2 * index)
+            title = f"Programme {index}"
+            if index == change_index:
+                title = "Regional interruption"
+            programs.append(ProgramData(
+                epg=epg, start_time=at, end_time=at + timedelta(hours=2), title=title,
+            ))
+        ProgramData.objects.bulk_create(programs)
+
+    def _stream(self, name, tvg_id):
+        return Stream.objects.create(
+            name=name, tvg_id=tvg_id, m3u_account=self.account,
+            channel_group=self.group, url=f"http://example.invalid/{name}/{tvg_id}",
+        )
+
+    def _write_xmltv(self, directory, epgs, *, changed_tvg_id=None, count=14,
+                     step=timedelta(hours=2), duration=timedelta(hours=2)):
+        now = timezone.now().replace(microsecond=0)
+        start = now - timedelta(hours=12)
+        path = Path(directory) / "source.xml"
+        with path.open("w", encoding="utf-8") as output:
+            output.write('<?xml version="1.0" encoding="UTF-8"?><tv>')
+            for epg in epgs:
+                output.write(f'<channel id="{epg.tvg_id}"><display-name>{epg.name}</display-name></channel>')
+            for epg in epgs:
+                for index in range(count):
+                    at = start + step * index
+                    stop = at + duration
+                    title = (
+                        f"Regional interruption {index}"
+                        if epg.tvg_id == changed_tvg_id and index == 6
+                        else f"Programme {index}"
+                    )
+                    output.write(
+                        f'<programme start="{at.strftime("%Y%m%d%H%M%S %z")}" '
+                        f'stop="{stop.strftime("%Y%m%d%H%M%S %z")}" '
+                        f'channel="{epg.tvg_id}"><title>{title}</title></programme>'
+                    )
+            output.write("</tv>")
+        self.source.file_path = str(path)
+        self.source.status = EPGSource.STATUS_SUCCESS
+        self.source.updated_at = timezone.now()
+        self.source.save(update_fields=["file_path", "status", "updated_at"])
+        return path
+
+    def _snapshot(self):
+        config, errors, _warnings = load_config(
+            {"rules": f"{self.group.name} = 301", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        return _read_snapshot(config), config
+
+    def test_official_programdata_proves_two_tvg_ids_share_a_schedule(self):
+        first = self._epg("schedule.first")
+        second = self._epg("schedule.second")
+        self._programs(first)
+        self._programs(second)
+        self._stream("Example Service HD", "schedule.first")
+        self._stream("Example Service 4K", "schedule.second")
+
+        snapshot, _config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertEqual(len({stream.epg_identity for stream in streams}), 1)
+        self.assertEqual(streams[0].epg_identity[0], "schedule_equivalent")
+
+    def test_official_programdata_detects_a_regional_schedule_contradiction(self):
+        first = self._epg("regional.first")
+        second = self._epg("regional.second")
+        self._programs(first)
+        self._programs(second, change_index=6)
+        self._stream("Regional Service HD", "regional.first")
+        self._stream("Regional Service 4K", "regional.second")
+
+        snapshot, config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+        from automap_channelarr.names import build_channel_entries
+        entries = build_channel_entries(streams, config)
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0].epg_conflict)
+
+    def test_insufficient_programdata_remains_unknown_and_does_not_merge_ids(self):
+        first = self._epg("sparse.first")
+        second = self._epg("sparse.second")
+        ProgramData.objects.create(
+            epg=first, start_time=timezone.now(),
+            end_time=timezone.now() + timedelta(hours=1), title="One shared event",
+        )
+        ProgramData.objects.create(
+            epg=second, start_time=timezone.now(),
+            end_time=timezone.now() + timedelta(hours=1), title="One shared event",
+        )
+        self._stream("Sparse Service HD", "sparse.first")
+        self._stream("Sparse Service 4K", "sparse.second")
+
+        snapshot, _config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+
+    def test_programdata_is_used_before_local_files_are_read(self):
+        first = self._epg("db.first")
+        second = self._epg("db.second")
+        self._programs(first)
+        self._programs(second)
+        self._stream("Database Service HD", "db.first")
+        self._stream("Database Service 4K", "db.second")
+
+        with patch(
+            "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+            side_effect=AssertionError("database evidence was sufficient"),
+        ):
+            snapshot, _config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertEqual(streams[0].epg_identity, streams[1].epg_identity)
+
+    def test_one_existing_compressed_xmltv_file_is_reused_for_all_candidate_ids(self):
+        epgs = [self._epg(f"file.{index}") for index in range(3)]
+        for index in range(3):
+            self._stream(f"File Service {('HD', '4K', 'SD')[index]}", f"file.{index}")
+        now = timezone.now().replace(minute=0, second=0, microsecond=0)
+        start = now - timedelta(hours=12)
+        records = []
+        for index in range(14):
+            at = start + timedelta(hours=2 * index)
+            xml_start = at.strftime("%Y%m%d%H%M%S %z")
+            xml_stop = (at + timedelta(hours=2)).strftime("%Y%m%d%H%M%S %z")
+            for epg in epgs:
+                records.append(
+                    f'<programme start="{xml_start}" stop="{xml_stop}" channel="{epg.tvg_id}">'
+                    f"<title>Programme {index}</title></programme>"
+                )
+        xml = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?><tv>"
+               + "".join(records) + "</tv>").encode()
+        with tempfile.TemporaryDirectory(prefix="automap-existing-xmltv-") as directory:
+            path = Path(directory) / "source.xml.gz"
+            with gzip.open(path, "wb") as output:
+                output.write(xml)
+            self.source.file_path = str(path)
+            self.source.save(update_fields=["file_path"])
+            with patch(
+                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                wraps=read_xmltv_schedules,
+            ) as parse_file:
+                snapshot, _config = self._snapshot()
+            self.assertEqual(parse_file.call_count, 1)
+            streams = snapshot.streams[(None, self.group.name)]
+            self.assertEqual(len({stream.epg_identity for stream in streams}), 1)
+
+    def test_corrupt_or_unavailable_source_file_leaves_identity_unknown(self):
+        first = self._epg("broken.first")
+        second = self._epg("broken.second")
+        self._stream("Broken Service HD", "broken.first")
+        self._stream("Broken Service 4K", "broken.second")
+        with tempfile.TemporaryDirectory(prefix="automap-corrupt-xmltv-") as directory:
+            path = Path(directory) / "corrupt.xml.gz"
+            path.write_bytes(b"not a gzip stream")
+            self.source.file_path = str(path)
+            self.source.save(update_fields=["file_path"])
+            snapshot, _config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+
+        with tempfile.TemporaryDirectory(prefix="automap-missing-xmltv-") as directory:
+            self.source.file_path = str(Path(directory) / "missing.xml")
+            self.source.save(update_fields=["file_path"])
+            snapshot, _config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+        self.assertEqual(first.tvg_id, "broken.first")
+        self.assertEqual(second.tvg_id, "broken.second")
+
+    def test_stale_programdata_cannot_keep_an_old_equivalence(self):
+        first = self._epg("stale.first")
+        second = self._epg("stale.second")
+        self._programs(first)
+        self._programs(second)
+        self.source.updated_at = timezone.now() - timedelta(days=4)
+        self.source.save(update_fields=["updated_at"])
+        self._stream("Stale Service HD", "stale.first")
+        self._stream("Stale Service 4K", "stale.second")
+
+        snapshot, _config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+
+    def test_local_xmltv_requires_active_recent_successful_source_metadata(self):
+        first = self._epg("source-state.first")
+        second = self._epg("source-state.second")
+        self._stream("Source State Service HD", first.tvg_id)
+        self._stream("Source State Service 4K", second.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-source-state-") as directory:
+            self._write_xmltv(directory, (first, second))
+            for case in ("inactive", "stale", "failed", "file-ahead-of-status"):
+                with self.subTest(case=case):
+                    self.source.refresh_from_db()
+                    self.source.is_active = True
+                    self.source.status = EPGSource.STATUS_SUCCESS
+                    self.source.updated_at = timezone.now()
+                    if case == "inactive":
+                        self.source.is_active = False
+                    elif case == "stale":
+                        self.source.updated_at = timezone.now() - timedelta(days=4)
+                    elif case == "failed":
+                        self.source.status = EPGSource.STATUS_ERROR
+                    elif case == "file-ahead-of-status":
+                        self.source.updated_at = timezone.now() - timedelta(minutes=5)
+                    self.source.save(update_fields=["is_active", "status", "updated_at"])
+                    with patch(
+                        "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                        wraps=read_xmltv_schedules,
+                    ) as parser:
+                        snapshot, _config = self._snapshot()
+                    streams = snapshot.streams[(None, self.group.name)]
+                    self.assertFalse(any(
+                        identity is not None and identity[0] == "schedule_equivalent"
+                        for identity in (stream.epg_identity for stream in streams)
+                    ))
+                    self.assertEqual(parser.call_count, 0)
+
+    def test_local_xmltv_result_is_discarded_if_source_enters_refresh_during_scan(self):
+        first = self._epg("refreshing.first")
+        second = self._epg("refreshing.second")
+        self._stream("Refreshing Service HD", first.tvg_id)
+        self._stream("Refreshing Service 4K", second.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-refresh-race-") as directory:
+            self._write_xmltv(directory, (first, second))
+            original_reader = read_xmltv_schedules
+
+            def mark_refreshing(path, tvg_ids, now):
+                parsed = original_reader(path, tvg_ids, now)
+                EPGSource.objects.filter(pk=self.source.pk).update(
+                    status=EPGSource.STATUS_FETCHING,
+                )
+                return parsed
+
+            with patch(
+                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                side_effect=mark_refreshing,
+            ) as parser:
+                snapshot, _config = self._snapshot()
+            self.assertEqual(parser.call_count, 1)
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertFalse(any(
+            identity is not None and identity[0] == "schedule_equivalent"
+            for identity in (stream.epg_identity for stream in streams)
+        ))
+
+    def test_local_xmltv_relevant_row_cap_discards_partial_schedule(self):
+        first = self._epg("row-cap.first")
+        with tempfile.TemporaryDirectory(prefix="automap-row-cap-") as directory:
+            path = self._write_xmltv(directory, (first,))
+            with patch(
+                "automap_channelarr.epg_equivalence.MAX_XMLTV_ROWS_PER_SOURCE", 2,
+            ):
+                with self.assertRaisesRegex(ValueError, "row limit"):
+                    read_xmltv_schedules(
+                        path, {first.tvg_id}, timezone.now(),
+                    )
+
+    def test_unprocessed_contradictory_xmltv_cannot_be_hidden_by_old_database_equivalence(self):
+        first = self._epg("fresh.first")
+        second = self._epg("fresh.second")
+        self._programs(first)
+        self._programs(second)
+        self._stream("Fresh Service HD", first.tvg_id)
+        self._stream("Fresh Service 4K", second.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-current-xmltv-") as directory:
+            self._write_xmltv(directory, (first, second), changed_tvg_id=second.tvg_id)
+            # Dispatcharr's last-success timestamp predates the changed local
+            # file, so the apparently equivalent ProgramData is no longer
+            # trustworthy for a destructive identity decision.
+            self.source.refresh_from_db()
+            self.source.updated_at = timezone.now() - timedelta(minutes=5)
+            self.source.save(update_fields=["updated_at"])
+            with patch(
+                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                wraps=read_xmltv_schedules,
+            ) as parser:
+                snapshot, _config = self._snapshot()
+            self.assertEqual(parser.call_count, 0)
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+
+    def test_current_programdata_contradiction_is_not_replaced_by_matching_local_feed(self):
+        first = self._epg("current-conflict.first")
+        second = self._epg("current-conflict.second")
+        self._programs(first)
+        self._programs(second, change_index=6)
+        self._stream("Current Conflict HD", first.tvg_id)
+        self._stream("Current Conflict 4K", second.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-current-conflict-") as directory:
+            # The stored XMLTV agrees, but Dispatcharr has already parsed a
+            # newer contradictory schedule into ProgramData.
+            self._write_xmltv(directory, (first, second))
+            with patch(
+                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                wraps=read_xmltv_schedules,
+            ) as parser:
+                snapshot, _config = self._snapshot()
+            self.assertEqual(parser.call_count, 0)
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+
+
+    def test_real_fusion_revalidates_equivalence_and_preserves_survivor_identity(self):
+        first = self._epg("fusion.first")
+        second = self._epg("fusion.second")
+        self._programs(first)
+        self._programs(second)
+        stream_first = self._stream("Fusion Service HD", "fusion.first")
+        stream_second = self._stream("Fusion Service 4K", "fusion.second")
+        survivor = Channel.objects.create(
+            channel_number=301, name="Survivor label", tvg_id="fusion.first",
+            epg_data=first, channel_group=self.group, user_level=0,
+        )
+        redundant = Channel.objects.create(
+            channel_number=302, name="Fusion Service HD", tvg_id="fusion.second",
+            epg_data=second, channel_group=self.group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=survivor, stream=stream_first, order=0)
+        ChannelStream.objects.create(channel=redundant, stream=stream_second, order=0)
+        original = (survivor.pk, survivor.uuid, survivor.channel_number, survivor.epg_data_id,
+                    survivor.tvg_id)
+        config, errors, _warnings = load_config(
+            {"rules": f"{self.group.name} = 301", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "owned-a", str(survivor.uuid))
+            .remember(config.rules[0].pool_id, "owned-b", str(redundant.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-official-schedule-merge-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run(
+                "run_now", {},
+                {
+                    "logger": logging.getLogger("automap-official-schedule-merge"),
+                    "settings": {
+                        "rules": f"{self.group.name} = 301",
+                        "grouping_mode": "epg_identity_name",
+                    },
+                    "data_dir": data_dir,
+                },
+            )
+        self.assertEqual(result["status"], "success", result)
+        survivor.refresh_from_db()
+        self.assertEqual(
+            (survivor.pk, survivor.uuid, survivor.channel_number,
+             survivor.epg_data_id, survivor.tvg_id), original,
+        )
+        self.assertFalse(Channel.objects.filter(pk=redundant.pk).exists())
+        self.assertEqual(
+            set(ChannelStream.objects.filter(channel=survivor).values_list("stream_id", flat=True)),
+            {stream_first.pk, stream_second.pk},
+        )
+
+    def test_real_dry_run_with_schedule_evidence_does_not_write_database_or_state(self):
+        first = self._epg("dryrun.first")
+        second = self._epg("dryrun.second")
+        self._programs(first)
+        self._programs(second)
+        stream_first = self._stream("Dry Run Service HD", "dryrun.first")
+        stream_second = self._stream("Dry Run Service 4K", "dryrun.second")
+        survivor = Channel.objects.create(
+            channel_number=301, name="Dry Run Keeper", tvg_id="dryrun.first",
+            epg_data=first, channel_group=self.group, user_level=0,
+        )
+        redundant = Channel.objects.create(
+            channel_number=302, name="Dry Run Service 4K", tvg_id="dryrun.second",
+            epg_data=second, channel_group=self.group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=survivor, stream=stream_first, order=0)
+        ChannelStream.objects.create(channel=redundant, stream=stream_second, order=0)
+        config, errors, _warnings = load_config(
+            {"rules": f"{self.group.name} = 301", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "dryrun-a", str(survivor.uuid))
+            .remember(config.rules[0].pool_id, "dryrun-b", str(redundant.uuid))
+        )
+        models = (Channel, ChannelStream, Stream, EPGSource, EPGData, ProgramData)
+        before = {
+            model._meta.label: tuple(
+                tuple(row) for row in model.objects.order_by("pk").values_list(
+                    *(field.attname for field in model._meta.concrete_fields)
+                )
+            )
+            for model in models
+        }
+        with tempfile.TemporaryDirectory(prefix="automap-official-schedule-dryrun-") as data_dir:
+            state_path = Path(data_dir) / "state.json"
+            save_state(str(state_path), state)
+            state_before = state_path.read_bytes()
+            result = Plugin().run(
+                "dry_run", {},
+                {
+                    "logger": logging.getLogger("automap-official-schedule-dryrun"),
+                    "settings": {
+                        "rules": f"{self.group.name} = 301",
+                        "grouping_mode": "epg_identity_name",
+                    },
+                    "data_dir": data_dir,
+                },
+            )
+            self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertEqual(result["status"], "success", result)
+        after = {
+            model._meta.label: tuple(
+                tuple(row) for row in model.objects.order_by("pk").values_list(
+                    *(field.attname for field in model._meta.concrete_fields)
+                )
+            )
+            for model in models
+        }
+        self.assertEqual(after, before)
+
+    def test_schedule_equivalence_is_revalidated_before_merge_apply(self):
+        from django.db import transaction
+        from automap_channelarr.planner import MergeChannels, plan
+        from automap_channelarr.plugin import _apply
+
+        first = self._epg("revalidate.first")
+        second = self._epg("revalidate.second")
+        self._programs(first)
+        self._programs(second)
+        stream_first = self._stream("Revalidate Service HD", "revalidate.first")
+        stream_second = self._stream("Revalidate Service 4K", "revalidate.second")
+        survivor = Channel.objects.create(
+            channel_number=301, name="Revalidate Keeper", tvg_id="revalidate.first",
+            epg_data=first, channel_group=self.group, user_level=0,
+        )
+        redundant = Channel.objects.create(
+            channel_number=302, name="Revalidate Service 4K", tvg_id="revalidate.second",
+            epg_data=second, channel_group=self.group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=survivor, stream=stream_first, order=0)
+        ChannelStream.objects.create(channel=redundant, stream=stream_second, order=0)
+        config, errors, _warnings = load_config(
+            {"rules": f"{self.group.name} = 301", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "revalidate-a", str(survivor.uuid))
+            .remember(config.rules[0].pool_id, "revalidate-b", str(redundant.uuid))
+        )
+        snapshot, _config = self._snapshot()
+        run = plan(config, snapshot, state, timezone.now())
+        self.assertTrue(any(isinstance(action, MergeChannels) for action in run.actions))
+        before_links = set(ChannelStream.objects.values_list("channel_id", "stream_id"))
+        ProgramData.objects.filter(epg=second, title="Programme 6").update(
+            title="New regional programme",
+        )
+        with self.assertRaisesRegex(RuntimeError, "schedule equivalence evidence changed"):
+            with transaction.atomic():
+                _apply(run, ownership_state=state)
+        self.assertEqual(Channel.objects.filter(pk__in=(survivor.pk, redundant.pk)).count(), 2)
+        self.assertEqual(set(ChannelStream.objects.values_list("channel_id", "stream_id")), before_links)
+
+    def test_snapshot_performance_with_80_independent_name_candidates(self):
+        count = 80
+        epgs = []
+        streams = []
+        for index in range(count):
+            for quality in ("HD", "4K"):
+                tvg_id = f"perf.{index}.{quality.lower()}"
+                epgs.append(EPGData(
+                    epg_source=self.source, tvg_id=tvg_id,
+                    name=f"Performance Channel {index:03d}",
+                ))
+        EPGData.objects.bulk_create(epgs)
+        epgs = list(EPGData.objects.filter(epg_source=self.source, tvg_id__startswith="perf."))
+        account = self.account
+        for epg in epgs:
+            quality = epg.tvg_id.rsplit(".", 1)[1].upper()
+            index = int(epg.tvg_id.split(".")[1])
+            streams.append(Stream(
+                name=f"Performance Channel {index:03d} {quality}",
+                tvg_id=epg.tvg_id, m3u_account=account,
+                channel_group=self.group,
+                url=f"http://example.invalid/perf/{epg.tvg_id}",
+            ))
+        Stream.objects.bulk_create(streams)
+        now = timezone.now()
+        start = now - timedelta(hours=12)
+        programs = []
+        for epg in epgs:
+            for index in range(14):
+                at = start + timedelta(hours=2 * index)
+                programs.append(ProgramData(
+                    epg=epg, start_time=at, end_time=at + timedelta(hours=2),
+                    title=f"Performance Programme {index}",
+                ))
+        ProgramData.objects.bulk_create(programs)
+
+        tracemalloc.start()
+        started = time.perf_counter()
+        snapshot, _config = self._snapshot()
+        elapsed = time.perf_counter() - started
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        logger = logging.getLogger("automap-official-performance")
+        logger.info(
+            "EPG equivalence benchmark: %s streams, %s EPG identities, %s programs, "
+            "80 same-name candidate pairs; snapshot %.3fs, peak Python allocations %.1f MiB",
+            len(streams), len(epgs), len(programs), elapsed, peak / (1024 * 1024),
+        )
+        self.assertEqual(len(snapshot.streams[(None, self.group.name)]), 2 * count)
+        self.assertLess(elapsed, 15.0)
+
+    def test_global_xmltv_fallback_reads_once_for_many_groups_and_100k_programmes(self):
+        candidate_groups = 20
+        candidate_epgs = []
+        new_streams = []
+        for index in range(candidate_groups):
+            for quality in ("HD", "4K"):
+                tvg_id = f"global.candidate.{index:02d}.{quality.lower()}"
+                candidate_epgs.append(EPGData(
+                    epg_source=self.source, tvg_id=tvg_id,
+                    name=f"Global Candidate {index:02d}",
+                ))
+        EPGData.objects.bulk_create(candidate_epgs)
+        candidate_epgs = list(EPGData.objects.filter(
+            epg_source=self.source, tvg_id__startswith="global.candidate.",
+        ).order_by("tvg_id"))
+        for epg in candidate_epgs:
+            quality = epg.tvg_id.rsplit(".", 1)[1].upper()
+            index = int(epg.tvg_id.split(".")[2])
+            new_streams.append(Stream(
+                name=f"Global Candidate {index:02d} {quality}",
+                tvg_id=epg.tvg_id, m3u_account=self.account,
+                channel_group=self.group,
+                url=f"http://example.invalid/global/{epg.tvg_id}",
+            ))
+        Stream.objects.bulk_create(new_streams)
+
+        now = timezone.now().replace(microsecond=0)
+        start = now - timedelta(hours=12)
+        with tempfile.TemporaryDirectory(prefix="automap-global-xmltv-") as directory:
+            path = Path(directory) / "global.xml"
+            with path.open("w", encoding="utf-8", buffering=1024 * 1024) as output:
+                output.write('<?xml version="1.0" encoding="UTF-8"?><tv>')
+                for channel_index in range(1000):
+                    channel_id = (
+                        candidate_epgs[channel_index].tvg_id
+                        if channel_index < len(candidate_epgs)
+                        else f"global.unmatched.{channel_index:04d}"
+                    )
+                    output.write(
+                        f'<channel id="{channel_id}"><display-name>Global {channel_index}</display-name></channel>'
+                    )
+                for channel_index in range(1000):
+                    channel_id = (
+                        candidate_epgs[channel_index].tvg_id
+                        if channel_index < len(candidate_epgs)
+                        else f"global.unmatched.{channel_index:04d}"
+                    )
+                    for programme_index in range(100):
+                        at = start + timedelta(minutes=20 * programme_index)
+                        stop = at + timedelta(minutes=20)
+                        output.write(
+                            f'<programme start="{at.strftime("%Y%m%d%H%M%S %z")}" '
+                            f'stop="{stop.strftime("%Y%m%d%H%M%S %z")}" '
+                            f'channel="{channel_id}"><title>Global programme {programme_index}</title></programme>'
+                        )
+                output.write("</tv>")
+            self.source.file_path = str(path)
+            self.source.status = EPGSource.STATUS_SUCCESS
+            self.source.updated_at = timezone.now()
+            self.source.save(update_fields=["file_path", "status", "updated_at"])
+
+            with patch(
+                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                wraps=read_xmltv_schedules,
+            ) as parse_file:
+                started = time.perf_counter()
+                snapshot, _config = self._snapshot()
+                elapsed = time.perf_counter() - started
+            self.assertEqual(parse_file.call_count, 1)
+            self.assertEqual(len(parse_file.call_args.args[1]), candidate_groups * 2)
+            streams = snapshot.streams[(None, self.group.name)]
+            identities = {stream.epg_identity for stream in streams if stream.tvg_id.startswith("global.candidate.")}
+            self.assertEqual(len(identities), candidate_groups)
+            self.assertTrue(all(identity[0] == "schedule_equivalent" for identity in identities))
+            logger = logging.getLogger("automap-global-xmltv-benchmark")
+            logger.info(
+                "Global XMLTV fallback benchmark: 1,000 channels, 100,000 programs, "
+                "%d candidate identities across %d groups; one scan in %.3fs",
+                candidate_groups * 2, candidate_groups, elapsed,
+            )
+            self.assertLess(elapsed, 30.0)
+
 
 
 if __name__ == "__main__":

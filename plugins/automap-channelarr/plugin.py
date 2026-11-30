@@ -24,7 +24,11 @@ from dataclasses import replace
 from datetime import datetime, timezone as dt_timezone
 
 from .config import DEFAULT_TEMPLATE, load_config
-from .names import StreamInfo
+from .epg_equivalence import (
+    compare_tvg_id_pairs,
+    is_schedule_identity,
+)
+from .names import StreamInfo, clean_display_name, normalize_name_only_key
 from .planner import (
     ChannelInfo,
     CreateChannel,
@@ -162,9 +166,7 @@ def _read_snapshot(config):
     streams = {}
     from apps.channels import epg_matching
     catalog, epg_tvg_index = epg_matching.build_epg_matching_catalog()
-    # AutoMap uses only Dispatcharr's native EPG identifiers. Different TVG-IDs
-    # are treated as distinct identities.
-    row_identity = {
+    raw_identity_by_row = {
         id(row): (
             ("tvg_id", row["tvg_id"].strip().casefold())
             if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
@@ -172,17 +174,6 @@ def _read_snapshot(config):
         )
         for row in catalog
     }
-    by_tvg_identity = {}
-    name_candidates = {}
-    for epg_row in catalog:
-        tvg = (epg_row.get("tvg_id") or "").strip().casefold()
-        identity = row_identity.get(id(epg_row), ("tvg_id", tvg))
-        if tvg:
-            by_tvg_identity.setdefault(tvg, set()).add(identity)
-        names = [epg_row.get("name"), *(epg_row.get("alternative_names") or [])]
-        for epg_name in names:
-            if isinstance(epg_name, str) and epg_name.strip():
-                name_candidates.setdefault(epg_name.strip().casefold(), set()).add(identity)
     clashes = set()
     for rule in rules:
         for account, group in rule.groups:
@@ -201,12 +192,51 @@ def _read_snapshot(config):
             stream_rows = list(qs.order_by("id").values(
                     "id", "name", "tvg_id", "m3u_account_id", "logo_url"
                 ))
-            for row in stream_rows:
-                identities = by_tvg_identity.get((row.get("tvg_id") or "").strip().casefold(), set())
-                if not identities:
-                    identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
-                row["epg_identity"] = next(iter(identities)) if len(identities) == 1 else None
             streams[(account, group)] = stream_rows
+
+    channel_rows = list(Channel.objects.values(
+        "id", "uuid", "name", "channel_number", "channel_group_id", "tvg_id", "epg_data_id"
+    ))
+
+    schedule_equivalent_ids = {}
+    normalized_epg_catalog = {
+        (tvg_id or "").strip().casefold(): row
+        for tvg_id, row in epg_tvg_index.items()
+        if isinstance(tvg_id, str) and tvg_id.strip()
+    }
+    if config.grouping_mode == "epg_identity_name":
+        candidate_groups = _schedule_identity_candidates(
+            config, config.rules, group_ids, streams, channel_rows, catalog,
+            normalized_epg_catalog,
+        )
+        schedule_equivalent_ids = compare_tvg_id_pairs(
+            candidate_groups, normalized_epg_catalog,
+            datetime.now(dt_timezone.utc),
+        )
+
+    def identity_for_row(epg_row):
+        tvg_id = (epg_row.get("tvg_id") or "").strip().casefold()
+        return schedule_equivalent_ids.get(tvg_id, raw_identity_by_row[id(epg_row)])
+
+    row_identity = {id(row): identity_for_row(row) for row in catalog}
+    by_tvg_identity = {}
+    name_candidates = {}
+    for epg_row in catalog:
+        tvg = (epg_row.get("tvg_id") or "").strip().casefold()
+        identity = row_identity.get(id(epg_row), ("tvg_id", tvg))
+        if tvg:
+            by_tvg_identity.setdefault(tvg, set()).add(identity)
+        names = [epg_row.get("name"), *(epg_row.get("alternative_names") or [])]
+        for epg_name in names:
+            if isinstance(epg_name, str) and epg_name.strip():
+                name_candidates.setdefault(epg_name.strip().casefold(), set()).add(identity)
+
+    for stream_rows in streams.values():
+        for row in stream_rows:
+            identities = by_tvg_identity.get((row.get("tvg_id") or "").strip().casefold(), set())
+            if not identities:
+                identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
+            row["epg_identity"] = next(iter(identities)) if len(identities) == 1 else None
 
     epg_identity_by_id = {row["id"]: row_identity.get(id(row)) for row in catalog}
     epg_identity_by_tvg = {}
@@ -216,9 +246,6 @@ def _read_snapshot(config):
             epg_identity_by_tvg.setdefault(tvg_id, set()).add(row_identity.get(id(row)))
 
     channels = {}
-    channel_rows = list(Channel.objects.values(
-        "id", "uuid", "name", "channel_number", "channel_group_id", "tvg_id", "epg_data_id"
-    ))
     for row in channel_rows:
         tvg_id = (row.get("tvg_id") or "").strip().casefold()
         identities = epg_identity_by_tvg.get(tvg_id, set())
@@ -298,6 +325,55 @@ def _read_snapshot(config):
         ambiguous_epg_names=frozenset(ambiguous_epg_names),
         fusion_blockers=_fusion_blockers(Channel, tuple(channels)),
         profile_memberships=_profile_memberships(tuple(channels)),
+    )
+
+
+def _schedule_identity_candidates(
+    config, rules, group_ids, streams, channel_rows, catalog, epg_by_tvg_id,
+):
+    """Collect TVG IDs only within configured target/name candidate groups."""
+    from collections import defaultdict
+
+    epg_tvg_by_id = {
+        row["id"]: (row.get("tvg_id") or "").strip().casefold()
+        for row in catalog
+    }
+    channel_group_ids = {
+        group_ids.get(rule.target or rule.groups[0][1])
+        for rule in rules
+        if rule.groups
+    }
+    candidates = defaultdict(set)
+
+    def add_candidate(target_id, name, tvg_id):
+        if target_id is None or not isinstance(name, str):
+            return
+        tvg_id = (tvg_id or "").strip().casefold()
+        if not tvg_id or tvg_id not in epg_by_tvg_id:
+            return
+        cleaned = clean_display_name(name, config.token_re)
+        name_key = normalize_name_only_key(cleaned)
+        if name_key:
+            candidates[(target_id, name_key)].add(tvg_id)
+
+    for rule in rules:
+        target_name = rule.target or (rule.groups[0][1] if rule.groups else None)
+        target_id = group_ids.get(target_name)
+        for account, group_name in rule.groups:
+            for row in streams.get((account, group_name), ()):
+                add_candidate(target_id, row.get("name"), row.get("tvg_id"))
+
+    for row in channel_rows:
+        if row.get("channel_group_id") not in channel_group_ids:
+            continue
+        add_candidate(row["channel_group_id"], row.get("name"), row.get("tvg_id"))
+        add_candidate(
+            row["channel_group_id"], row.get("name"),
+            epg_tvg_by_id.get(row.get("epg_data_id")),
+        )
+    return tuple(
+        ids for ids in candidates.values()
+        if len(ids) > 1
     )
 
 
@@ -436,9 +512,22 @@ def _validate_merge(action, ownership_state):
     from apps.channels import epg_matching
     catalog, _tvg_index = epg_matching.build_epg_matching_catalog()
     identities = _epg_catalog_row_identities(catalog)
+    epg_rows_by_id = {row["id"]: row for row in catalog}
+    identity_tvg_ids = (
+        set(action.epg_identity[1])
+        if is_schedule_identity(action.epg_identity)
+        else set()
+    )
+    if identity_tvg_ids and not _revalidate_schedule_identity(action.epg_identity, catalog):
+        raise RuntimeError("fusion aborted: schedule equivalence evidence changed or expired")
 
     def channel_identity(channel):
         assigned = identities.get(channel.epg_data_id)
+        assigned_row = epg_rows_by_id.get(channel.epg_data_id)
+        assigned_tvg = (
+            (assigned_row.get("tvg_id") or "").strip().casefold()
+            if assigned_row else ""
+        )
         tvg_id = (channel.tvg_id or "").strip().casefold()
         candidates = {
             identities.get(row["id"])
@@ -450,6 +539,18 @@ def _validate_merge(action, ownership_state):
         if tvg_id and len(candidates) > 1:
             return None, True, None
         by_tvg = next(iter(candidates)) if candidates else None
+        if identity_tvg_ids:
+            if tvg_id and tvg_id not in identity_tvg_ids:
+                return None, True, by_tvg
+            if assigned_tvg and assigned_tvg not in identity_tvg_ids:
+                return None, True, by_tvg
+            if (tvg_id or assigned_tvg) and (not tvg_id or not assigned_tvg or (
+                tvg_id in identity_tvg_ids and assigned_tvg in identity_tvg_ids
+            )):
+                assigned = action.epg_identity if assigned_tvg else assigned
+                by_tvg = action.epg_identity if tvg_id else by_tvg
+                if assigned_tvg and not tvg_id:
+                    by_tvg = action.epg_identity
         if assigned is not None and by_tvg is not None and assigned != by_tvg:
             return None, True, by_tvg
         return assigned or by_tvg, False, by_tvg
@@ -502,6 +603,25 @@ def _epg_catalog_row_identities(catalog):
         )
         for row in catalog
     }
+
+
+def _revalidate_schedule_identity(identity, catalog):
+    if not is_schedule_identity(identity):
+        return False
+    from .epg_equivalence import compare_tvg_id_pairs
+
+    catalog_by_tvg = {
+        (row.get("tvg_id") or "").strip().casefold(): row
+        for row in catalog
+        if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
+    }
+    tvg_ids = identity[1]
+    if any(tvg_id not in catalog_by_tvg for tvg_id in tvg_ids):
+        return False
+    resolved = compare_tvg_id_pairs(
+        (tvg_ids,), catalog_by_tvg, datetime.now(dt_timezone.utc),
+    )
+    return bool(tvg_ids) and all(resolved.get(tvg_id) == identity for tvg_id in tvg_ids)
 
 
 def _merge_channel(action, ownership_state):

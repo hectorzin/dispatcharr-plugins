@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import timezone as dt_timezone
 
 from .events import build_event_entries
+from .epg_equivalence import is_schedule_identity
 from .names import (
     build_channel_entries, clean_display_name, normalize_key,
     normalize_name_only_key,
@@ -758,6 +759,7 @@ def _plan_actions(
                 not entry.epg_conflict
                 and channel.id not in fusion_survivor_ids
                 and not state.preserves_channel_config(channel.uuid)
+                and not is_schedule_identity(entry.epg_identity)
                 and tvg_id
                 and channel.tvg_id != tvg_id
             ):
