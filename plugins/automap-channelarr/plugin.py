@@ -28,7 +28,9 @@ from .epg_equivalence import (
     compare_tvg_id_pairs,
     is_schedule_identity,
 )
-from .names import StreamInfo, clean_display_name, normalize_name_only_key
+from .names import (
+    StreamInfo, clean_display_name, normalize_name_only_key, valid_tvg_id,
+)
 from .planner import (
     ChannelInfo,
     CreateChannel,
@@ -168,8 +170,8 @@ def _read_snapshot(config):
     catalog, epg_tvg_index = epg_matching.build_epg_matching_catalog()
     raw_identity_by_row = {
         id(row): (
-            ("tvg_id", row["tvg_id"].strip().casefold())
-            if isinstance(row.get("tvg_id"), str) and row["tvg_id"].strip()
+            ("tvg_id", valid_tvg_id(row.get("tvg_id")))
+            if valid_tvg_id(row.get("tvg_id"))
             else ("id", row["id"])
         )
         for row in catalog
@@ -200,9 +202,9 @@ def _read_snapshot(config):
 
     schedule_equivalent_ids = {}
     normalized_epg_catalog = {
-        (tvg_id or "").strip().casefold(): row
+        valid_tvg_id(tvg_id): row
         for tvg_id, row in epg_tvg_index.items()
-        if isinstance(tvg_id, str) and tvg_id.strip()
+        if valid_tvg_id(tvg_id)
     }
     if config.grouping_mode == "epg_identity_name":
         candidate_groups = _schedule_identity_candidates(
@@ -215,7 +217,7 @@ def _read_snapshot(config):
         )
 
     def identity_for_row(epg_row):
-        tvg_id = (epg_row.get("tvg_id") or "").strip().casefold()
+        tvg_id = valid_tvg_id(epg_row.get("tvg_id"))
         return schedule_equivalent_ids.get(tvg_id, raw_identity_by_row[id(epg_row)])
 
     row_identity = {id(row): identity_for_row(row) for row in catalog}
@@ -224,7 +226,7 @@ def _read_snapshot(config):
     for epg_row in catalog:
         tvg = (epg_row.get("tvg_id") or "").strip().casefold()
         identity = row_identity.get(id(epg_row), ("tvg_id", tvg))
-        if tvg:
+        if tvg and valid_tvg_id(tvg):
             by_tvg_identity.setdefault(tvg, set()).add(identity)
         names = [epg_row.get("name"), *(epg_row.get("alternative_names") or [])]
         for epg_name in names:
@@ -233,7 +235,7 @@ def _read_snapshot(config):
 
     for stream_rows in streams.values():
         for row in stream_rows:
-            identities = by_tvg_identity.get((row.get("tvg_id") or "").strip().casefold(), set())
+            identities = by_tvg_identity.get(valid_tvg_id(row.get("tvg_id")), set())
             if not identities:
                 identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
             row["epg_identity"] = next(iter(identities)) if len(identities) == 1 else None
@@ -241,13 +243,13 @@ def _read_snapshot(config):
     epg_identity_by_id = {row["id"]: row_identity.get(id(row)) for row in catalog}
     epg_identity_by_tvg = {}
     for row in catalog:
-        tvg_id = (row.get("tvg_id") or "").strip().casefold()
+        tvg_id = valid_tvg_id(row.get("tvg_id"))
         if tvg_id:
             epg_identity_by_tvg.setdefault(tvg_id, set()).add(row_identity.get(id(row)))
 
     channels = {}
     for row in channel_rows:
-        tvg_id = (row.get("tvg_id") or "").strip().casefold()
+        tvg_id = valid_tvg_id(row.get("tvg_id"))
         identities = epg_identity_by_tvg.get(tvg_id, set())
         tvg_identity = next(iter(identities)) if len(identities) == 1 else None
         epg_identity = epg_identity_by_id.get(row["epg_data_id"])
@@ -281,9 +283,9 @@ def _read_snapshot(config):
     # Optional display-name aliases are read when supplied by the host.
     streams = {pool: tuple(StreamInfo(**row) for row in rows) for pool, rows in streams.items()}
     epg_ids = {
-        tvg_id: row["id"]
+        valid_tvg_id(tvg_id): row["id"]
         for tvg_id, row in epg_tvg_index.items()
-        if tvg_id
+        if valid_tvg_id(tvg_id)
     }
     epg_name_ids = {}
     ambiguous_epg_names = set()
@@ -348,7 +350,7 @@ def _schedule_identity_candidates(
     def add_candidate(target_id, name, tvg_id):
         if target_id is None or not isinstance(name, str):
             return
-        tvg_id = (tvg_id or "").strip().casefold()
+        tvg_id = valid_tvg_id(tvg_id)
         if not tvg_id or tvg_id not in epg_by_tvg_id:
             return
         cleaned = clean_display_name(name, config.token_re)

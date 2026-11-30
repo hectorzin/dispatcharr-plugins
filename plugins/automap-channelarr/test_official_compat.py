@@ -21,6 +21,7 @@ except RuntimeError:
     pass
 
 from django.test import TestCase  # noqa: E402
+from django.db import connection  # noqa: E402
 
 from apps.channels import epg_matching  # noqa: E402
 from apps.channels.models import Channel, ChannelGroup, ChannelStream, Stream  # noqa: E402
@@ -39,7 +40,33 @@ from automap_channelarr.state import MappingState, save_state  # noqa: E402
 from automap_channelarr.epg_equivalence import read_xmltv_schedules  # noqa: E402
 
 
+def _ensure_database_only_epg_defaults():
+    """Some local PostgreSQL templates retain a fork-only, non-model column.
+
+    Keep these official tests runnable against a pristine official model while
+    giving that unrelated column its empty JSON value if it exists in the test
+    database template. The plugin never reads or writes this field.
+    """
+    if any(field.name == "alternative_names" for field in EPGData._meta.fields):
+        return
+    with connection.cursor() as cursor:
+        columns = {
+            field.name for field in connection.introspection.get_table_description(
+                cursor, EPGData._meta.db_table,
+            )
+        }
+        if "alternative_names" in columns:
+            table = connection.ops.quote_name(EPGData._meta.db_table)
+            column = connection.ops.quote_name("alternative_names")
+            cursor.execute(f"ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT '[]'::jsonb")
+
+
 class OfficialDispatcharrCompatibilityTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        _ensure_database_only_epg_defaults()
+
     def setUp(self):
         # These tests run against official Dispatcharr, whose native catalog
         # exposes primary EPG names and TVG IDs only.
@@ -190,6 +217,11 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
 
 
 class OfficialScheduleEquivalenceIntegrationTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        _ensure_database_only_epg_defaults()
+
     def setUp(self):
         self.source = EPGSource.objects.create(
             name="Official schedule evidence", source_type="xmltv", priority=10,

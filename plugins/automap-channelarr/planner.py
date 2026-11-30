@@ -16,7 +16,7 @@ from .events import build_event_entries
 from .epg_equivalence import is_schedule_identity
 from .names import (
     build_channel_entries, clean_display_name, normalize_key,
-    normalize_name_only_key,
+    normalize_name_only_key, valid_tvg_id,
 )
 
 
@@ -401,8 +401,6 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
     fusions = []
     protected = set()
     write_blocked = set()
-    if config.grouping_mode != "epg_identity_name":
-        return fusions, protected, write_blocked
 
     channels_by_id = snapshot.channels
     channels_by_tvg_identity = defaultdict(set)
@@ -441,6 +439,12 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         report["identities"].update(repr(identity) for identity in identities if identity)
         report["reasons"].add(reason)
 
+    all_owned_uuids = {
+        uuid
+        for pool in pools
+        for _key, (uuid, _missing) in state.pools.get(pool.pool_id, {}).items()
+        if uuid
+    }
     owners_by_pool = {}
     for pool in pools:
         target_id = snapshot.group_ids.get(pool.target_name)
@@ -454,26 +458,46 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         # survivor by an identity entry in an earlier or later pool.
         for key in pool.active:
             entry = pool.entries[key]
-            if entry.epg_conflict:
-                expected = {stream.id for stream in entry.streams}
+            expected = {stream.id for stream in entry.streams}
+            mismatches = []
+            for stream in entry.streams:
+                if not stream.epg_identity:
+                    continue
+                for channel_id in channels_by_stream.get(stream.id, ()):
+                    channel = channels_by_id[channel_id]
+                    if channel.group_id == target_id and _channel_conflicts_with_identity(
+                        channel, stream.epg_identity,
+                    ):
+                        mismatches.append((channel_id, stream.epg_identity))
+            if entry.epg_conflict or mismatches:
                 related = channels_linking(expected)
+                assigned = pool.channels.get(key)
+                if assigned is not None:
+                    related.add(assigned.id)
                 for name_key in entry.name_keys:
-                    related.update(channels_by_group_name.get((target_id, name_key), ()))
+                    if entry.epg_conflict:
+                        related.update(channels_by_group_name.get((target_id, name_key), ()))
                 related = {
                     channel_id for channel_id in related
                     if channels_by_id[channel_id].group_id == target_id
                 }
-                identities = {stream.epg_identity for stream in entry.streams if stream.epg_identity}
+                identities = {
+                    identity for _channel_id, identity in mismatches
+                } | {stream.epg_identity for stream in entry.streams if stream.epg_identity}
                 for channel_id in related:
                     channel = channels_by_id[channel_id]
                     write_blocked.add(channel.id)
-                    if channel.uuid in owner_by_uuid:
+                    if channel.uuid in all_owned_uuids:
                         protected.add(channel.id)
                     report_conflict(
                         channel, entry.name, identities,
-                        "conflicting stream identities in the normalized-name group",
+                        (
+                            "conflicting stream identities in the normalized-name group"
+                            if entry.epg_conflict
+                            else "a stream EPG identity contradicts its existing channel"
+                        ),
                     )
-                if related and pool.channels.get(key) is None:
+                if related:
                     pool.blocked_keys.add(key)
                 continue
             if not entry.epg_identity:
@@ -482,7 +506,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 channel = channels_by_id[channel_id]
                 if channel.group_id == target_id and channel.epg_conflict:
                     write_blocked.add(channel.id)
-                    if channel.uuid in owner_by_uuid:
+                    if channel.uuid in all_owned_uuids:
                         protected.add(channel.id)
                     report_conflict(
                         channel, entry.name, {entry.epg_identity},
@@ -497,6 +521,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             f"{sorted(report['identities'])}; reason(s) {sorted(report['reasons'])}; "
             f"streams {tuple(sorted(links_by_channel.get(channel.id, ())))}"
         )
+
+    if config.grouping_mode != "epg_identity_name":
+        return fusions, protected, write_blocked
 
     # If a protected channel would otherwise be the only identity match for an
     # unclaimed entry, suppress its indirect CreateChannel as well.
@@ -525,6 +552,11 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         for key in pool.active:
             entry = pool.entries[key]
             expected_stream_ids = tuple(stream.id for stream in entry.streams)
+            if key in pool.blocked_keys:
+                continue
+            assigned_channel = pool.channels.get(key)
+            if assigned_channel is not None and assigned_channel.id in write_blocked:
+                continue
             if not entry.epg_identity:
                 if not entry.epg_conflict:
                     # Without a unique EPG identity, old tracked groups can no
@@ -643,6 +675,25 @@ def _fusion_message(status, entry, channel, survivor, snapshot, reason):
         f"EPG identity {entry.epg_identity!r}; streams {tuple(links)}; "
         f"reason: {reason}"
     )
+
+
+def _channel_conflicts_with_identity(channel, identity):
+    """Treat existing channel EPG metadata as a write barrier, never evidence
+    that unrelated streams should be grouped together."""
+    if channel.epg_conflict:
+        return True
+    if channel.epg_identity is not None and channel.epg_identity != identity:
+        return True
+    if channel.epg_tvg_identity is not None and channel.epg_tvg_identity != identity:
+        return True
+    tvg_id = valid_tvg_id(channel.tvg_id)
+    if not tvg_id:
+        return False
+    if is_schedule_identity(identity):
+        return tvg_id not in set(identity[1])
+    if isinstance(identity, tuple) and len(identity) == 2 and identity[0] == "tvg_id":
+        return tvg_id != identity[1]
+    return False
 
 
 def _format_number(number):

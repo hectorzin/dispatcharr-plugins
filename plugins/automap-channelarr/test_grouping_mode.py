@@ -249,6 +249,17 @@ class GroupingModeTests(unittest.TestCase):
         self.assertEqual([entry.key for entry in entries], ["channel", "other", "elsewhere"])
         self.assertEqual([item.id for item in entries[0].streams], [2, 1])
 
+    def test_generic_tvg_ids_are_not_positive_cross_name_grouping_evidence(self):
+        from automap_channelarr.names import valid_tvg_id
+
+        self.assertIsNone(valid_tvg_id("ext"))
+        self.assertIsNone(valid_tvg_id("generic"))
+        entries = grouped([
+            stream(1, "Dark", "dark.es"),
+            stream(2, "M+ Terror", "ext"),
+        ])
+        self.assertEqual([entry.key for entry in entries], ["dark", "mterror"])
+
     def test_original_mode_preserves_transitive_tvg_id_merging(self):
         entries = grouped([
             stream(1, "Alpha", "x"),

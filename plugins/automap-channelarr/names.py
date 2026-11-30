@@ -78,7 +78,10 @@ _EMPTY_BRACKETS_RE = re.compile(r"\([^\w()]*\)|\[[^\w\[\]]*\]")
 # Numbered or lettered provider tags on regular channels: 'TV4 (1)', 'TV4 (B)'.
 _PAREN_TAG_RE = re.compile(r"\(\s*(?:\d+|[A-Za-z])\s*\)")
 # tvg-id placeholders that mean "no tvg-id".
-_TVG_ID_PLACEHOLDERS = frozenset(("null", "undefined"))
+_TVG_ID_PLACEHOLDERS = frozenset((
+    "0", "default", "ext", "generic", "n/a", "na", "none", "null",
+    "undefined", "unknown",
+))
 _QUALITY_RES = [
     (re.compile(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", re.IGNORECASE), rank)
     for token, rank in QUALITY_RANKS.items()
@@ -319,7 +322,7 @@ def _normalize_name_only_stream_key(stream, cleaned_name, token_re):
 
 
 def valid_tvg_id(tvg_id):
-    """Lower-cased tvg-id, or None when blank or a 'null'/'undefined' placeholder."""
+    """Lower-cased, meaningful TVG-ID; generic placeholders are not evidence."""
     value = (tvg_id or "").strip().lower()
     return value if value and value not in _TVG_ID_PLACEHOLDERS else None
 

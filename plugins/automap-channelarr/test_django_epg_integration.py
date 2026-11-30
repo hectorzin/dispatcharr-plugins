@@ -273,6 +273,105 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.assertEqual(ChannelStream.objects.filter(channel=conflict_channel).count(), 42)
         self.assertEqual(ChannelStream.objects.filter(channel=identity_channel).count(), 7)
 
+    def test_wrong_single_stream_tvg_id_cannot_mix_dark_and_terror_in_any_mode(self):
+        """A single stale provider TVG-ID must not move another channel's
+        failover stream into Dark, under either legacy grouping or EPG mode."""
+        dark_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="dark.es", name="Dark",
+        )
+        for mode in ("original", "name", "epg_identity_name"):
+            with self.subTest(mode=mode):
+                account = M3UAccount.objects.create(name=f"Dark Terror {mode}")
+                group = ChannelGroup.objects.create(name=f"Dark Terror source {mode}")
+                ChannelGroupM3UAccount.objects.create(
+                    channel_group=group, m3u_account=account, enabled=True,
+                    auto_channel_sync=False,
+                )
+                dark_streams = [Stream.objects.create(
+                    name="Dark HD" if index % 2 else "Dark",
+                    tvg_id="dark.es", m3u_account=account, channel_group=group,
+                    url=f"http://example.invalid/dark/{mode}/{index}",
+                ) for index in range(5)]
+                dark_generic = Stream.objects.create(
+                    name="Dark SD", tvg_id="ext", m3u_account=account,
+                    channel_group=group, url=f"http://example.invalid/dark/{mode}/ext",
+                )
+                terror_streams = [Stream.objects.create(
+                    name="M+ Terror HD" if index % 2 else "M+ Terror",
+                    tvg_id="cima.es.cine.terror", m3u_account=account,
+                    channel_group=group,
+                    url=f"http://example.invalid/terror/{mode}/{index}",
+                ) for index in range(5)]
+                terror_generic = Stream.objects.create(
+                    name="M+ Terror SD", tvg_id="ext", m3u_account=account,
+                    channel_group=group,
+                    url=f"http://example.invalid/terror/{mode}/ext",
+                )
+                incorrect = Stream.objects.create(
+                    name="M+ Terror HD", tvg_id="dark.es", m3u_account=account,
+                    channel_group=group,
+                    url=f"http://example.invalid/terror/{mode}/stale-id",
+                )
+                dark = Channel.objects.create(
+                    channel_number=2024, name="Dark", tvg_id="dark.es",
+                    epg_data=dark_epg, channel_group=group, user_level=0,
+                )
+                terror = Channel.objects.create(
+                    channel_number=2030, name="M+ Terror",
+                    tvg_id="cima.es.cine.terror", channel_group=group, user_level=0,
+                )
+                dark_ids = {stream.pk for stream in (*dark_streams, dark_generic)}
+                terror_ids = {stream.pk for stream in (*terror_streams, terror_generic, incorrect)}
+                ChannelStream.objects.bulk_create([
+                    ChannelStream(channel=dark, stream=stream, order=index)
+                    for index, stream in enumerate((*dark_streams, dark_generic))
+                ] + [
+                    ChannelStream(channel=terror, stream=stream, order=index)
+                    for index, stream in enumerate((*terror_streams, terror_generic, incorrect))
+                ])
+                settings = {
+                    "rules": f"{group.name} = 1000",
+                    "grouping_mode": mode,
+                    "orphan_grace_days": 0,
+                }
+                pool_id = f"/{group.name}"
+                owned_state = (
+                    MappingState()
+                    .remember(pool_id, "dark-previous", str(dark.uuid))
+                    .remember(pool_id, "terror-previous", str(terror.uuid))
+                )
+                with tempfile.TemporaryDirectory(prefix=f"automap-dark-terror-{mode}-") as data_dir:
+                    save_state(str(Path(data_dir) / "state.json"), owned_state)
+                    context = {
+                        "logger": logging.getLogger(f"automap-dark-terror-{mode}"),
+                        "settings": settings, "data_dir": data_dir,
+                    }
+                    before = self._fusion_database_state()
+                    state_before = (Path(data_dir) / "state.json").read_bytes()
+                    with self.assertLogs(context["logger"], level="WARNING") as captured:
+                        dry = Plugin().run("dry_run", {}, context)
+                    dry_output = "\n".join(captured.output)
+                    self.assertEqual(dry["status"], "success", dry)
+                    self.assertIn("contradict", dry_output.casefold())
+                    self.assertEqual(self._fusion_database_state(), before)
+                    self.assertEqual((Path(data_dir) / "state.json").read_bytes(), state_before)
+
+                    with self.assertLogs(context["logger"], level="WARNING"):
+                        applied = Plugin().run("run_now", {}, context)
+                    self.assertEqual(applied["status"], "success", applied)
+                    self.assertEqual(set(Channel.objects.filter(
+                        channel_group=group
+                    ).values_list("pk", flat=True)), {dark.pk, terror.pk})
+                    self.assertEqual(set(ChannelStream.objects.filter(
+                        channel=dark
+                    ).values_list("stream_id", flat=True)), dark_ids)
+                    self.assertEqual(set(ChannelStream.objects.filter(
+                        channel=terror
+                    ).values_list("stream_id", flat=True)), terror_ids)
+                    self.assertEqual(ChannelStream.objects.filter(
+                        stream_id=incorrect.pk
+                    ).count(), 1)
+
     def test_real_plugin_dry_run_preserves_database_and_existing_channel_links(self):
         account = M3UAccount.objects.create(name="Automap Dry Run Account")
         group = ChannelGroup.objects.create(name="Automap Dry Run Source")
