@@ -35,7 +35,7 @@ _package.__path__ = [str(_plugin_dir)]
 sys.modules.setdefault("automap_channelarr", _package)
 from automap_channelarr.config import load_config  # noqa: E402
 from automap_channelarr.names import StreamInfo, build_channel_entries  # noqa: E402
-from automap_channelarr.plugin import Plugin  # noqa: E402
+from automap_channelarr.plugin import Plugin, _read_snapshot  # noqa: E402
 from automap_channelarr.state import MappingState, load_state, save_state  # noqa: E402
 
 
@@ -449,6 +449,165 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                     self.assertEqual(set(ChannelStream.objects.filter(
                         channel=survivor
                     ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
+
+    def test_production_aliases_unindexed_stream_ids_recover_ten_identity_fusions(self):
+        """Reproduce and protect the reported production catalog/stream shape.
+
+        Existing channels have canonical EPG associations, but their six linked
+        streams use five TVG IDs absent from XMLTV plus the generic `ext` ID.
+        This differs from the older alias regression, where stream TVG IDs were
+        the canonical XMLTV IDs and therefore resolved directly.
+        """
+        cases = (
+            ("M+ Estrenos", "movistarestrenos.es", "mv1", 1147),
+            ("M+ Estrenos 2", "movistarestrenos.es", "mv1", 1147),
+            ("M+ Cine", "movistarestrenos.es", "mv1", 1147),
+            ("M+ Cine Selección", "movistarestrenos.es", "mv1", 1147),
+            ("M+ Cine Español", "movistardcine.es", "dcesp", 1086),
+            ("M+ Cine Español 2", "movistardcine.es", "dcesp", 1086),
+            ("M+ Cine Español 3", "movistardcine.es", "dcesp", 1086),
+            ("M+ Acción", "movistaraccion.es", "cpacci", 1074),
+            ("M+ Acción 3", "movistaraccion.es", "cpacci", 1074),
+            ("M+ Comedia", "movistarcomedia.es", "cpcome", 1076),
+            ("M+ Comedia 2", "movistarcomedia.es", "cpcome", 1076),
+            ("M+ Drama 3", "moviestardrama.es", "cpcole", 1075),
+            ("M+ Drama 2", "moviestardrama.es", None, None),
+            ("M+ Drama", "moviestardrama.es", "cpcole", 1075),
+            ("M+ Clásicos 3", "movistarclasicos.es", "mclas", 1123),
+            ("M+ Clásicos 2", "movistarclasicos.es", "mclas", 1123),
+            ("M+ Clásicos", "movistarclasicos.es", "mclas", 1123),
+        )
+        account = M3UAccount.objects.create(name="Production alias fixture account")
+        group = ChannelGroup.objects.create(name="Production alias fixture source")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        catalog = {
+            "mv1": (1147, "M+ Estrenos"),
+            "dcesp": (1086, "M+ Cine Español"),
+            "cpacci": (1074, "M+ Acción"),
+            "cpcome": (1076, "M+ Comedia"),
+            "cpcole": (1075, "M+ Drama"),
+            "mclas": (1123, "M+ Clásicos"),
+        }
+        epgs = {}
+        for tvg_id, (epg_pk, epg_name) in catalog.items():
+            epgs[tvg_id] = EPGData.objects.create(
+                pk=epg_pk, epg_source=self.source, tvg_id=tvg_id,
+                name=epg_name,
+                alternative_names=[f"{epg_name} FULL HD", f"{epg_name} 4K"],
+            )
+
+        production_numbers = (
+            2000, 2002, 2007, 2008, 2004, 2005, 2009, 2011, 2012,
+            2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020,
+        )
+        created = []
+        channel_streams = {}
+        for index, (name, raw_tvg_id, canonical_id, _production_pk) in enumerate(cases):
+            channel = Channel.objects.create(
+                channel_number=production_numbers[index], name=name, tvg_id=raw_tvg_id,
+                epg_data=epgs.get(canonical_id), channel_group=group, user_level=0,
+            )
+            linked = []
+            for stream_index in range(6):
+                stream = Stream.objects.create(
+                    # This deliberately does not match an EPG primary or alias
+                    # exactly; identity comes from the existing channel link
+                    # and matching non-generic provider TVG-ID.
+                    name=f"{name} provider feed",
+                    tvg_id=raw_tvg_id if stream_index < 5 else "ext",
+                    m3u_account=account, channel_group=group,
+                    url=f"http://example.invalid/prod-alias/{index}/{stream_index}",
+                )
+                linked.append(stream)
+                ChannelStream.objects.create(
+                    channel=channel, stream=stream, order=stream_index,
+                )
+            created.append(channel)
+            channel_streams[channel.pk] = linked
+
+        settings = {
+            "rules": f"{group.name} = 2000",
+            "grouping_mode": "epg_identity_name",
+        }
+        config, errors, _warnings = load_config(settings, {account.name})
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+
+        # All raw feed IDs are absent from the XMLTV index. The five meaningful
+        # IDs resolve through their exact linked channel; generic ext stays unknown.
+        for channel, (name, raw_tvg_id, canonical_id, _production_pk) in zip(created, cases):
+            with self.subTest(channel=name):
+                actual_channel = snapshot.channels[channel.pk]
+                expected = ("tvg_id", canonical_id) if canonical_id else None
+                self.assertEqual(actual_channel.epg_identity, expected)
+                resolved = [
+                    stream.epg_identity
+                    for pool_streams in snapshot.streams.values()
+                    for stream in pool_streams
+                    if stream.id in {item.pk for item in channel_streams[channel.pk]}
+                ]
+                self.assertEqual(
+                    resolved,
+                    ([("tvg_id", canonical_id)] * 5 + [None]
+                     if canonical_id else [None] * 6),
+                )
+                self.assertNotIn(raw_tvg_id, snapshot.epg_ids)
+
+        # Run the real plugin Dry Run with all existing channels tracked as
+        # owned. It must report exactly ten merges; Drama 2 stays independent.
+        state = MappingState()
+        for index, channel in enumerate(created):
+            state = state.remember(
+                config.rules[0].pool_id, f"existing:{index}", str(channel.uuid),
+            )
+        expected_survivors = {
+            number: (channel.pk, channel.uuid)
+            for number, channel in zip(
+                (2000, 2004, 2011, 2013, 2015, 2016, 2018),
+                (created[0], created[4], created[7], created[9], created[11], created[12], created[14]),
+            )
+        }
+        with tempfile.TemporaryDirectory(prefix="automap-prod-alias-repro-") as data_dir:
+            state_path = Path(data_dir) / "state.json"
+            save_state(str(state_path), state)
+            state_before = state_path.read_bytes()
+            logger = logging.getLogger("automap-prod-alias-repro")
+            before = self._fusion_database_state()
+            with self.assertLogs(logger, level="INFO") as captured:
+                result = Plugin().run("dry_run", {}, {
+                    "logger": logger, "settings": settings, "data_dir": data_dir,
+                })
+            output = "\n".join(captured.output)
+            self.assertEqual(self._fusion_database_state(), before)
+            self.assertEqual(state_path.read_bytes(), state_before)
+            self.assertEqual(output.count("would merge channel"), 10, output)
+            self.assertNotIn("fusion BLOCKED", output)
+
+            applied = Plugin().run("run_now", {}, {
+                "logger": logger, "settings": settings, "data_dir": data_dir,
+            })
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(applied["status"], "success", applied)
+        self.assertEqual(
+            set(Channel.objects.filter(channel_group=group).values_list("channel_number", flat=True)),
+            {2000, 2004, 2011, 2013, 2015, 2016, 2018},
+        )
+        for number, (channel_id, channel_uuid) in expected_survivors.items():
+            self.assertTrue(Channel.objects.filter(
+                pk=channel_id, uuid=channel_uuid, channel_number=number,
+            ).exists())
+        expected_stream_ids = {
+            stream.pk for channel_stream_set in channel_streams.values()
+            for stream in channel_stream_set
+        }
+        actual_stream_ids = list(ChannelStream.objects.filter(
+            channel__channel_group=group,
+        ).values_list("stream_id", flat=True))
+        self.assertEqual(set(actual_stream_ids), expected_stream_ids)
+        self.assertEqual(len(actual_stream_ids), len(expected_stream_ids))
 
     def test_real_plugin_dry_run_preserves_database_and_existing_channel_links(self):
         account = M3UAccount.objects.create(name="Automap Dry Run Account")

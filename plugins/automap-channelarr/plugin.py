@@ -233,13 +233,6 @@ def _read_snapshot(config):
             if isinstance(epg_name, str) and epg_name.strip():
                 name_candidates.setdefault(epg_name.strip().casefold(), set()).add(identity)
 
-    for stream_rows in streams.values():
-        for row in stream_rows:
-            identities = by_tvg_identity.get(valid_tvg_id(row.get("tvg_id")), set())
-            if not identities:
-                identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
-            row["epg_identity"] = next(iter(identities)) if len(identities) == 1 else None
-
     epg_identity_by_id = {row["id"]: row_identity.get(id(row)) for row in catalog}
     epg_identity_by_tvg = {}
     for row in catalog:
@@ -273,11 +266,47 @@ def _read_snapshot(config):
             epg_conflict=epg_conflict,
         )
     links = {}
+    linked_channels_by_stream = {}
     for channel_id, stream_id in (
         ChannelStream.objects.order_by("channel_id", "order", "id")
         .values_list("channel_id", "stream_id")
     ):
         links.setdefault(channel_id, []).append(stream_id)
+        linked_channels_by_stream.setdefault(stream_id, []).append(channel_id)
+
+    # Resolve a provider-specific TVG-ID through an existing stream/channel
+    # association only when the stream's meaningful TVG-ID exactly matches
+    # that channel's and the channel has one non-conflicting EPG identity. The
+    # assigned EPG association alone is not enough: the direct stream link and
+    # exact non-generic TVG-ID match are also required. Generic IDs, unlinked
+    # streams, and channels with contradictory metadata remain unresolved.
+    # This bridges unindexed stream/channel aliases to the EPG identity already
+    # attached to the channel that currently owns that stream.
+    for stream_rows in streams.values():
+        for row in stream_rows:
+            identities = by_tvg_identity.get(valid_tvg_id(row.get("tvg_id")), set())
+            if not identities:
+                identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
+            resolved = next(iter(identities)) if len(identities) == 1 else None
+            if resolved is None and config.grouping_mode == "epg_identity_name":
+                stream_tvg_id = valid_tvg_id(row.get("tvg_id"))
+                linked_ids = linked_channels_by_stream.get(row["id"], ())
+                linked = [channels.get(channel_id) for channel_id in linked_ids]
+                if stream_tvg_id and linked and all(linked):
+                    anchored_identities = set()
+                    for channel in linked:
+                        channel_tvg_id = valid_tvg_id(channel.tvg_id)
+                        if (
+                            channel_tvg_id != stream_tvg_id
+                            or channel.epg_conflict
+                            or channel.epg_identity is None
+                        ):
+                            anchored_identities.clear()
+                            break
+                        anchored_identities.add(channel.epg_identity)
+                    if len(anchored_identities) == 1:
+                        resolved = next(iter(anchored_identities))
+            row["epg_identity"] = resolved
 
     # Reuse Dispatcharr's native active EPG catalog and exact-name index.
     # Optional display-name aliases are read when supplied by the host.

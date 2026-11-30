@@ -264,6 +264,82 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
             channel=survivor,
         ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
 
+    def test_official_resolves_unindexed_stream_alias_via_its_existing_channel_link(self):
+        account = M3UAccount.objects.create(name="Official unindexed alias account")
+        group = ChannelGroup.objects.create(name="Official unindexed alias group")
+        streams = [
+            Stream.objects.create(
+                name=name, tvg_id="provider.sports", m3u_account=account,
+                channel_group=group,
+                url=f"http://example.invalid/official-unindexed/{index}",
+            )
+            for index, name in enumerate(("Sports One", "Sports Two"))
+        ]
+        survivor = Channel.objects.create(
+            channel_number=221, name="Sports One", tvg_id="provider.sports",
+            epg_data=self.sports, channel_group=group, user_level=0,
+        )
+        redundant = Channel.objects.create(
+            channel_number=222, name="Sports Two", tvg_id="provider.sports",
+            epg_data=self.sports, channel_group=group, user_level=0,
+        )
+        survivor_identity = (survivor.pk, survivor.uuid, survivor.channel_number)
+        ChannelStream.objects.create(channel=survivor, stream=streams[0], order=0)
+        ChannelStream.objects.create(channel=redundant, stream=streams[1], order=0)
+        settings = {
+            "rules": f"{group.name} = 221",
+            "grouping_mode": "epg_identity_name",
+        }
+        config, errors, _warnings = load_config(settings, {account.name})
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+        self.assertNotIn("provider.sports", snapshot.epg_ids)
+        self.assertEqual(
+            {stream.epg_identity for pool in snapshot.streams.values() for stream in pool},
+            {("tvg_id", "xmltv.sports")},
+        )
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "legacy-one", str(survivor.uuid))
+            .remember(config.rules[0].pool_id, "legacy-two", str(redundant.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-official-unindexed-alias-") as data_dir:
+            state_path = Path(data_dir) / "state.json"
+            save_state(str(state_path), state)
+            state_before = state_path.read_bytes()
+            logger = logging.getLogger("automap-official-unindexed-alias")
+            before = (
+                tuple(Channel.objects.order_by("pk").values_list("pk", "uuid", "channel_number", "epg_data_id")),
+                tuple(ChannelStream.objects.order_by("pk").values_list("pk", "channel_id", "stream_id")),
+            )
+            with self.assertLogs(logger, level="INFO") as captured:
+                dry = Plugin().run("dry_run", {}, {
+                    "logger": logger, "settings": settings, "data_dir": data_dir,
+                })
+            self.assertEqual(dry["status"], "success", dry)
+            self.assertIn("would merge channel #222", "\n".join(captured.output))
+            self.assertEqual(
+                (
+                    tuple(Channel.objects.order_by("pk").values_list("pk", "uuid", "channel_number", "epg_data_id")),
+                    tuple(ChannelStream.objects.order_by("pk").values_list("pk", "channel_id", "stream_id")),
+                ),
+                before,
+            )
+            self.assertEqual(state_path.read_bytes(), state_before)
+            applied = Plugin().run("run_now", {}, {
+                "logger": logger, "settings": settings, "data_dir": data_dir,
+            })
+
+        self.assertEqual(applied["status"], "success", applied)
+        survivor.refresh_from_db()
+        self.assertEqual(
+            (survivor.pk, survivor.uuid, survivor.channel_number), survivor_identity,
+        )
+        self.assertFalse(Channel.objects.filter(pk=redundant.pk).exists())
+        self.assertEqual(set(ChannelStream.objects.filter(
+            channel=survivor,
+        ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
+
 
 class OfficialScheduleEquivalenceIntegrationTests(TestCase):
     @classmethod
