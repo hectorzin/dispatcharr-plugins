@@ -411,8 +411,13 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         for channel_id, stream_ids in snapshot.links.items()
     }
     for channel in snapshot.channels.values():
-        if channel.epg_tvg_identity:
-            channels_by_tvg_identity[channel.epg_tvg_identity].add(channel.id)
+        candidate_identity = (
+            channel.epg_identity
+            if channel.epg_data_id is not None and not channel.epg_conflict
+            else channel.epg_tvg_identity
+        )
+        if candidate_identity:
+            channels_by_tvg_identity[candidate_identity].add(channel.id)
         name_key = normalize_name_only_key(
             clean_display_name(channel.name, config.token_re)
         )
@@ -591,7 +596,11 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 and channel.epg_identity == entry.epg_identity
                 and not channel.epg_conflict
                 and (
-                    channel.epg_tvg_identity == entry.epg_identity
+                    (
+                        channel.epg_data_id is not None
+                        and channel.epg_identity == entry.epg_identity
+                    )
+                    or channel.epg_tvg_identity == entry.epg_identity
                     or bool(set(snapshot.links.get(channel.id, ())) & set(expected_stream_ids))
                 )
             ]
@@ -687,6 +696,8 @@ def _channel_identity_relation(channel, identity):
     """
     if channel.epg_conflict:
         return "unknown"
+    if channel.epg_data_id is not None:
+        return "equivalent" if channel.epg_identity == identity else "unknown"
     resolved = tuple(
         value for value in (channel.epg_identity, channel.epg_tvg_identity)
         if value is not None

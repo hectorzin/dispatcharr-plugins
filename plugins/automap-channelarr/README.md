@@ -289,6 +289,29 @@ A group that exists but currently matches no streams is skipped with a warning.
 | Event lead time (hours before start) | 36 | Events further ahead are not created yet; 0 creates all |
 | Event removal (hours after start) | 6 | Event channels are deleted this long after their start time |
 
+## `epg_identity_name` identity contract
+
+The **EPG identity + name** grouping mode follows this evidence hierarchy. It
+is an architectural invariant for future changes to the plugin:
+
+1. Channels assigned the same EPG entry have the same channel identity.
+2. Channels assigned different EPG entries have the same channel identity only
+   when their schedules are demonstrably equivalent.
+3. Once either assigned-EPG rule establishes identity, secondary inferences
+   from names, original TVG-IDs, stream names or TVG-IDs, resolutions, or IPTV
+   providers cannot invalidate it.
+4. Contradictory schedules, or different assigned EPG entries without proven
+   schedule equivalence, do not authorize a fusion. Similar names alone are
+   insufficient.
+5. If no EPG entry is assigned, the mode falls back to its secondary identity
+   resolution mechanisms, retaining their ambiguity and conflict protections.
+
+Identity evidence and permission to change data are separate decisions. A
+candidate fusion must still pass channel ownership and mapping-scope checks,
+dependency and profile checks, stream-preservation checks, and transactional
+revalidation. Establishing that two channels represent the same service does
+not bypass those operational safeguards.
+
 ## Actions
 
 - **Run Now** - apply the rules immediately (asks for confirmation).

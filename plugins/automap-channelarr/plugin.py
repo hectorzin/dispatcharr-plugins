@@ -248,8 +248,10 @@ def _read_snapshot(config):
         epg_identity = epg_identity_by_id.get(row["epg_data_id"])
         epg_conflict = bool(
             (row["epg_data_id"] is not None and epg_identity is None)
-            or (tvg_id and len(identities) > 1)
-            or (epg_identity and tvg_identity and epg_identity != tvg_identity)
+            or (
+                row["epg_data_id"] is None
+                and tvg_id and len(identities) > 1
+            )
         )
         if epg_identity is None and tvg_identity is not None:
             epg_identity = tvg_identity
@@ -274,38 +276,55 @@ def _read_snapshot(config):
         links.setdefault(channel_id, []).append(stream_id)
         linked_channels_by_stream.setdefault(stream_id, []).append(channel_id)
 
-    # Resolve a provider-specific TVG-ID through an existing stream/channel
-    # association only when the stream's meaningful TVG-ID exactly matches
-    # that channel's and the channel has one non-conflicting EPG identity. The
-    # assigned EPG association alone is not enough: the direct stream link and
-    # exact non-generic TVG-ID match are also required. Generic IDs, unlinked
-    # streams, and channels with contradictory metadata remain unresolved.
-    # This bridges unindexed stream/channel aliases to the EPG identity already
-    # attached to the channel that currently owns that stream.
+    # Resolve stream identities from the host catalog. In epg_identity_name,
+    # a consistent assigned EPG identity on every current owner is stronger
+    # evidence than per-stream TVG/name inference. Otherwise the alias bridge
+    # below requires a direct link and an exact meaningful TVG-ID match.
     for stream_rows in streams.values():
         for row in stream_rows:
             identities = by_tvg_identity.get(valid_tvg_id(row.get("tvg_id")), set())
             if not identities:
                 identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
             resolved = next(iter(identities)) if len(identities) == 1 else None
-            if resolved is None and config.grouping_mode == "epg_identity_name":
-                stream_tvg_id = valid_tvg_id(row.get("tvg_id"))
+            if config.grouping_mode == "epg_identity_name":
                 linked_ids = linked_channels_by_stream.get(row["id"], ())
                 linked = [channels.get(channel_id) for channel_id in linked_ids]
-                if stream_tvg_id and linked and all(linked):
-                    anchored_identities = set()
-                    for channel in linked:
-                        channel_tvg_id = valid_tvg_id(channel.tvg_id)
-                        if (
-                            channel_tvg_id != stream_tvg_id
-                            or channel.epg_conflict
-                            or channel.epg_identity is None
-                        ):
-                            anchored_identities.clear()
-                            break
-                        anchored_identities.add(channel.epg_identity)
-                    if len(anchored_identities) == 1:
-                        resolved = next(iter(anchored_identities))
+                # Assigned EPG is the highest-ranked evidence. When every
+                # current channel owner has the same resolved, non-conflicting
+                # assignment, it supersedes per-stream TVG/name inferences.
+                assigned = {
+                    channel.epg_identity
+                    for channel in linked
+                    if channel is not None
+                    and channel.epg_data_id is not None
+                    and not channel.epg_conflict
+                    and channel.epg_identity is not None
+                }
+                if (
+                    linked and all(linked)
+                    and all(channel.epg_data_id is not None for channel in linked)
+                    and all(not channel.epg_conflict for channel in linked)
+                    and len(assigned) == 1
+                ):
+                    resolved = next(iter(assigned))
+                elif resolved is None:
+                    # Preserve the unassigned-channel alias fallback, which
+                    # requires a direct stream link and exact meaningful ID.
+                    stream_tvg_id = valid_tvg_id(row.get("tvg_id"))
+                    if stream_tvg_id and linked and all(linked):
+                        anchored_identities = set()
+                        for channel in linked:
+                            channel_tvg_id = valid_tvg_id(channel.tvg_id)
+                            if (
+                                channel_tvg_id != stream_tvg_id
+                                or channel.epg_conflict
+                                or channel.epg_identity is None
+                            ):
+                                anchored_identities.clear()
+                                break
+                            anchored_identities.add(channel.epg_identity)
+                        if len(anchored_identities) == 1:
+                            resolved = next(iter(anchored_identities))
             row["epg_identity"] = resolved
 
     # Reuse Dispatcharr's native active EPG catalog and exact-name index.
@@ -566,9 +585,7 @@ def _validate_merge(action, ownership_state):
             if (row.get("tvg_id") or "").strip().casefold() == tvg_id and tvg_id
         }
         if channel.epg_data_id is not None and assigned is None:
-            return None, True, None
-        if tvg_id and len(candidates) > 1:
-            return None, True, None
+            return None, True, None, None
         by_tvg = next(iter(candidates)) if candidates else None
         if identity_tvg_ids:
             # Compare resolved identities. A raw channel TVG-ID outside this
@@ -579,9 +596,14 @@ def _validate_merge(action, ownership_state):
                 assigned = action.epg_identity
             if tvg_id in identity_tvg_ids:
                 by_tvg = action.epg_identity
-        if assigned is not None and by_tvg is not None and assigned != by_tvg:
-            return None, True, by_tvg
-        return assigned or by_tvg, False, by_tvg
+        # A valid assigned EPG identity outranks the channel's original TVG-ID.
+        # The snapshot has already resolved schedule-equivalent assignments;
+        # map those members to the planned identity before comparing.
+        if assigned is not None:
+            return assigned, False, by_tvg, assigned
+        if tvg_id and len(candidates) > 1:
+            return None, True, None, None
+        return by_tvg, False, by_tvg, None
 
     links_by_channel = {}
     for channel_id, stream_id in ChannelStream.objects.select_for_update().filter(
@@ -589,13 +611,14 @@ def _validate_merge(action, ownership_state):
     ).values_list("channel_id", "stream_id"):
         links_by_channel.setdefault(channel_id, set()).add(stream_id)
     for channel in (survivor, redundant):
-        identity, conflict, tvg_identity = channel_identity(channel)
+        identity, conflict, tvg_identity, assigned_identity = channel_identity(channel)
         if conflict or identity != action.epg_identity:
             raise RuntimeError(
                 "fusion aborted: EPG identity is missing, ambiguous, inconsistent or not proven equivalent"
             )
         if (
-            tvg_identity != action.epg_identity
+            assigned_identity != action.epg_identity
+            and tvg_identity != action.epg_identity
             and not (links_by_channel.get(channel.pk, set()) & set(action.stream_ids))
         ):
             raise RuntimeError(
