@@ -382,7 +382,6 @@ def _schedule_identity_candidates(
     config, rules, group_ids, streams, channel_rows, catalog, epg_by_tvg_id,
 ):
     """Collect assigned EPG IDs within mapping targets, independent of names."""
-    from collections import defaultdict
 
     epg_tvg_by_id = {
         row["id"]: (row.get("tvg_id") or "").strip().casefold()
@@ -393,35 +392,28 @@ def _schedule_identity_candidates(
         for rule in rules
         if rule.groups
     }
-    candidates = defaultdict(set)
+    candidates = set()
 
-    def add_candidate(target_id, name, tvg_id):
-        if target_id is None:
-            return
+    def add_candidate(tvg_id):
         tvg_id = valid_tvg_id(tvg_id)
         if not tvg_id or tvg_id not in epg_by_tvg_id:
             return
-        candidates[target_id].add(tvg_id)
+        candidates.add(tvg_id)
 
     for rule in rules:
-        target_name = rule.target or (rule.groups[0][1] if rule.groups else None)
-        target_id = group_ids.get(target_name)
         for account, group_name in rule.groups:
             for row in streams.get((account, group_name), ()):
-                add_candidate(target_id, row.get("name"), row.get("tvg_id"))
+                add_candidate(row.get("tvg_id"))
 
     for row in channel_rows:
         if row.get("channel_group_id") not in channel_group_ids:
             continue
-        add_candidate(row["channel_group_id"], row.get("name"), row.get("tvg_id"))
-        add_candidate(
-            row["channel_group_id"], row.get("name"),
-            epg_tvg_by_id.get(row.get("epg_data_id")),
-        )
-    # One target is the complete mapping scope. The schedule comparator builds
-    # a sparse fingerprint index before comparing pairs, so this avoids both
-    # name-based misses and a blind all-pairs schedule scan.
-    return tuple(ids for ids in candidates.values() if len(ids) > 1)
+        add_candidate(row.get("tvg_id"))
+        add_candidate(epg_tvg_by_id.get(row.get("epg_data_id")))
+    # All configured mapping targets share one EPG identity scope. The
+    # comparator's sparse fingerprint index keeps this global candidate set
+    # efficient without using a destination group as an identity boundary.
+    return (candidates,) if len(candidates) > 1 else ()
 
 
 def _profile_memberships(channel_ids):
@@ -476,6 +468,12 @@ def _apply(run, ownership_state=None):
     for action in run.actions:
         if isinstance(action, MergeChannels):
             _validate_merge(action, ownership_state or state)
+        elif (
+            isinstance(action, UpdateChannel)
+            and action.group_id is not None
+            and action.group_id != action.expected_group_id
+        ):
+            _validate_rehome(action, ownership_state or state)
     profiles = list(ChannelProfile.objects.all())
     groups = {}
 
@@ -492,8 +490,12 @@ def _apply(run, ownership_state=None):
             for field, value in action.fields.items():
                 if field == "epg_data":
                     channel.epg_data_id = value
+                elif field == "channel_group":
+                    channel.channel_group_id = value
                 else:
                     setattr(channel, field, value)
+            if action.group_id is not None:
+                channel.channel_group_id = action.group_id
             if action.fields:
                 channel.save(update_fields=list(action.fields))
             _sync_streams(channel, action.stream_ids)
@@ -549,12 +551,28 @@ def _validate_merge(action, ownership_state):
         raise RuntimeError("fusion aborted: one of the channels no longer exists")
     if str(survivor.uuid) != action.survivor_uuid or str(redundant.uuid) != action.redundant_uuid:
         raise RuntimeError("fusion aborted: channel identity changed after planning")
-    pool = (ownership_state.pools.get(action.pool_id, {}) if ownership_state else {})
-    owned = {uuid for uuid, _missing in pool.values() if uuid}
+    owner_pool_ids = action.owner_pool_ids or (action.pool_id,)
+    owned = {
+        uuid
+        for pool_id in owner_pool_ids
+        for uuid, _missing in (
+            ownership_state.pools.get(pool_id, {}).values()
+            if ownership_state else ()
+        )
+        if uuid
+    }
     if action.survivor_uuid not in owned or action.redundant_uuid not in owned:
         raise RuntimeError("fusion aborted: both channels are not tracked as AutoMap-owned")
-    if survivor.channel_group_id != action.group_id or redundant.channel_group_id != action.group_id:
-        raise RuntimeError("fusion aborted: channels no longer share the planned group")
+    allowed_groups = set(action.allowed_group_ids) | {action.group_id}
+    if (
+        survivor.channel_group_id not in {
+            action.survivor_expected_group_id, action.group_id,
+        }
+        or redundant.channel_group_id != action.redundant_expected_group_id
+        or action.survivor_expected_group_id not in allowed_groups
+        or action.redundant_expected_group_id not in allowed_groups
+    ):
+        raise RuntimeError("fusion aborted: channel group changed outside the planned mapping scope")
 
     from apps.channels import epg_matching
     catalog, _tvg_index = epg_matching.build_epg_matching_catalog()
@@ -644,6 +662,70 @@ def _validate_merge(action, ownership_state):
         raise RuntimeError("fusion aborted: profile membership states conflict")
 
 
+def _validate_rehome(action, ownership_state):
+    """Revalidate ownership, EPG identity, scope and links before moving a channel."""
+    from apps.channels.models import Channel, ChannelStream
+
+    channel = Channel.objects.select_for_update().filter(pk=action.channel_id).first()
+    if channel is None:
+        raise RuntimeError("channel move aborted: channel no longer exists")
+    if channel.channel_group_id != action.expected_group_id:
+        raise RuntimeError("channel move aborted: source group changed after planning")
+    allowed_groups = set(action.allowed_group_ids) | {action.group_id}
+    if action.expected_group_id not in allowed_groups:
+        raise RuntimeError("channel move aborted: source group is outside the configured mapping scope")
+    owner_pool_ids = action.owner_pool_ids
+    owned = {
+        uuid
+        for pool_id in owner_pool_ids
+        for uuid, _missing in (
+            ownership_state.pools.get(pool_id, {}).values()
+            if ownership_state else ()
+        )
+        if uuid
+    }
+    if str(channel.uuid) not in owned:
+        raise RuntimeError("channel move aborted: channel is not tracked as AutoMap-owned")
+
+    from apps.channels import epg_matching
+    catalog, _index = epg_matching.build_epg_matching_catalog()
+    rows_by_id = {row["id"]: row for row in catalog}
+    identities = _epg_catalog_row_identities(catalog)
+    assigned = identities.get(channel.epg_data_id)
+    assigned_row = rows_by_id.get(channel.epg_data_id)
+    assigned_tvg = valid_tvg_id(assigned_row.get("tvg_id")) if assigned_row else None
+    channel_tvg = valid_tvg_id(channel.tvg_id)
+    if is_schedule_identity(action.epg_identity):
+        if not _revalidate_schedule_identity(action.epg_identity, catalog):
+            raise RuntimeError("channel move aborted: schedule equivalence changed or expired")
+        members = set(action.epg_identity[1])
+        if assigned_tvg in members or channel_tvg in members:
+            resolved = action.epg_identity
+        else:
+            resolved = assigned
+    else:
+        candidates = {
+            identities.get(row["id"])
+            for row in catalog
+            if channel_tvg and valid_tvg_id(row.get("tvg_id")) == channel_tvg
+        }
+        resolved = assigned if assigned is not None else (
+            next(iter(candidates)) if len(candidates) == 1 else None
+        )
+    if resolved != action.epg_identity:
+        raise RuntimeError("channel move aborted: EPG identity changed or is no longer proven")
+
+    stream_ids = set(ChannelStream.objects.select_for_update().filter(
+        channel=channel,
+    ).values_list("stream_id", flat=True))
+    if not stream_ids or not stream_ids.issubset(action.stream_ids):
+        raise RuntimeError("channel move aborted: stream associations changed after planning")
+    if "channel_number" in action.fields and Channel.objects.select_for_update().filter(
+        channel_number=action.fields["channel_number"],
+    ).exclude(pk=channel.pk).exists():
+        raise RuntimeError("channel move aborted: destination number became occupied")
+
+
 def _epg_catalog_row_identities(catalog):
     return {
         row["id"]: (
@@ -682,6 +764,10 @@ def _merge_channel(action, ownership_state):
     _validate_merge(action, ownership_state)
     survivor = Channel.objects.get(pk=action.survivor_id)
     redundant = Channel.objects.get(pk=action.redundant_id)
+    survivor.channel_group_id = action.group_id
+    if action.survivor_number_after is not None:
+        survivor.channel_number = action.survivor_number_after
+    survivor.save(update_fields=("channel_group", "channel_number"))
     existing_streams = set(ChannelStream.objects.filter(
         channel=survivor
     ).values_list("stream_id", flat=True))

@@ -142,6 +142,107 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
         self.assertIsNone(snapshot.epg_name_ids["shared primary"])
         self.assertIn("shared primary", snapshot.ambiguous_epg_names)
 
+    def test_official_cross_group_epg_identity_uses_first_textual_rule_destination(self):
+        account = M3UAccount.objects.create(name="Official cross-rule account")
+        sport_group = ChannelGroup.objects.create(name="Official cross SPORT")
+        fourk_group = ChannelGroup.objects.create(name="Official cross 4K")
+        guide = EPGData.objects.create(
+            epg_source=self.sports.epg_source,
+            tvg_id="official-cross-rule", name="Official native guide",
+        )
+        first_stream = Stream.objects.create(
+            name="DAZN F1", tvg_id=guide.tvg_id, m3u_account=account,
+            channel_group=sport_group, url="http://example.invalid/official-cross/sport",
+        )
+        second_stream = Stream.objects.create(
+            name="Unrelated UHD label", tvg_id=guide.tvg_id, m3u_account=account,
+            channel_group=fourk_group, url="http://example.invalid/official-cross/4k",
+        )
+        first = Channel.objects.create(
+            channel_number=5000, name="DAZN F1", tvg_id=guide.tvg_id,
+            epg_data=guide, channel_group=sport_group, user_level=0,
+        )
+        second = Channel.objects.create(
+            channel_number=3000, name="F1 UHD", tvg_id=guide.tvg_id,
+            epg_data=guide, channel_group=fourk_group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=first, stream=first_stream, order=0)
+        ChannelStream.objects.create(channel=second, stream=second_stream, order=0)
+        settings = {
+            "rules": "Official cross SPORT = 5000\nOfficial cross 4K = 3000",
+            "grouping_mode": "epg_identity_name",
+            "orphan_grace_days": 0,
+        }
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "owned-sport", str(first.uuid))
+            .remember(config.rules[1].pool_id, "owned-4k", str(second.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-official-cross-rule-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-official-cross-rule"),
+                "settings": settings, "data_dir": data_dir,
+            })
+
+        self.assertEqual(result["status"], "success", result)
+        first.refresh_from_db()
+        self.assertEqual(first.channel_group_id, sport_group.pk)
+        self.assertEqual(first.channel_number, 5000)
+        self.assertFalse(Channel.objects.filter(pk=second.pk).exists())
+        self.assertEqual(
+            set(ChannelStream.objects.filter(channel=first).values_list("stream_id", flat=True)),
+            {first_stream.pk, second_stream.pk},
+        )
+
+    def test_official_secondary_only_channel_is_revalidated_and_moved(self):
+        account = M3UAccount.objects.create(name="Official rehome account")
+        sport_group = ChannelGroup.objects.create(name="Official rehome SPORT")
+        fourk_group = ChannelGroup.objects.create(name="Official rehome 4K")
+        first_stream = Stream.objects.create(
+            name="Sports One", tvg_id="provider-sport", m3u_account=account,
+            channel_group=sport_group, url="http://example.invalid/official-rehome/sport",
+        )
+        second_stream = Stream.objects.create(
+            name="Sports One UHD", tvg_id="provider-4k", m3u_account=account,
+            channel_group=fourk_group, url="http://example.invalid/official-rehome/4k",
+        )
+        channel = Channel.objects.create(
+            channel_number=3000, name="Sports One UHD", tvg_id="private-channel-id",
+            epg_data=self.sports, channel_group=fourk_group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=channel, stream=first_stream, order=0)
+        ChannelStream.objects.create(channel=channel, stream=second_stream, order=1)
+        settings = {
+            "rules": "Official rehome SPORT = 5000\nOfficial rehome 4K = 3000",
+            "grouping_mode": "epg_identity_name",
+            "orphan_grace_days": 0,
+        }
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        state = MappingState().remember(
+            config.rules[1].pool_id, "legacy-4k", str(channel.uuid),
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-official-rehome-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-official-rehome"),
+                "settings": settings, "data_dir": data_dir,
+            })
+
+        self.assertEqual(result["status"], "success", result)
+        channel.refresh_from_db()
+        self.assertEqual(channel.channel_group_id, sport_group.pk)
+        self.assertEqual(channel.channel_number, 5000)
+        self.assertEqual(
+            set(ChannelStream.objects.filter(channel=channel).values_list(
+                "stream_id", flat=True,
+            )),
+            {first_stream.pk, second_stream.pk},
+        )
+
     def test_original_and_normalized_name_modes_keep_their_behavior(self):
         original_config, original_snapshot = self._snapshot("original")
         name_config, name_snapshot = self._snapshot("name")
@@ -872,6 +973,64 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
             with transaction.atomic():
                 _apply(run, ownership_state=state)
         self.assertEqual(Channel.objects.filter(pk__in=(survivor.pk, redundant.pk)).count(), 2)
+        self.assertEqual(set(ChannelStream.objects.values_list("channel_id", "stream_id")), before_links)
+
+    def test_cross_group_schedule_equivalence_revalidates_before_merge_apply(self):
+        from django.db import transaction
+        from automap_channelarr.planner import MergeChannels, plan
+        from automap_channelarr.plugin import _apply
+
+        first = self._epg("cross-revalidate.first")
+        second = self._epg("cross-revalidate.second")
+        self._programs(first)
+        self._programs(second)
+        fourk_group = ChannelGroup.objects.create(name="Cross revalidation 4K")
+        stream_first = self._stream("Cross revalidation SPORT", "cross-revalidate.first")
+        stream_second = Stream.objects.create(
+            name="Cross revalidation UHD", tvg_id="cross-revalidate.second",
+            m3u_account=self.account, channel_group=fourk_group,
+            url="http://example.invalid/cross-revalidation/4k",
+        )
+        survivor = Channel.objects.create(
+            channel_number=5000, name="Cross revalidation keeper",
+            tvg_id="cross-revalidate.first", epg_data=first,
+            channel_group=self.group, user_level=0,
+        )
+        redundant = Channel.objects.create(
+            channel_number=3000, name="Cross revalidation UHD",
+            tvg_id="cross-revalidate.second", epg_data=second,
+            channel_group=fourk_group, user_level=0,
+        )
+        ChannelStream.objects.create(channel=survivor, stream=stream_first, order=0)
+        ChannelStream.objects.create(channel=redundant, stream=stream_second, order=0)
+        settings = {
+            "rules": f"{self.group.name} = 5000\n{fourk_group.name} = 3000",
+            "grouping_mode": "epg_identity_name",
+        }
+        config, errors, _warnings = load_config(settings, {self.account.name})
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "cross-revalidate-a", str(survivor.uuid))
+            .remember(config.rules[1].pool_id, "cross-revalidate-b", str(redundant.uuid))
+        )
+        snapshot = _read_snapshot(config)
+        run = plan(config, snapshot, state, timezone.now())
+        merges = [action for action in run.actions if isinstance(action, MergeChannels)]
+        self.assertEqual(len(merges), 1)
+        self.assertEqual(merges[0].group_id, self.group.pk)
+        before_links = set(ChannelStream.objects.values_list("channel_id", "stream_id"))
+        ProgramData.objects.filter(epg=second, title="Programme 6").update(
+            title="New cross-group regional programme",
+        )
+        with self.assertRaisesRegex(RuntimeError, "schedule equivalence evidence changed"):
+            with transaction.atomic():
+                _apply(run, ownership_state=state)
+        self.assertEqual(Channel.objects.filter(pk__in=(survivor.pk, redundant.pk)).count(), 2)
+        survivor.refresh_from_db()
+        redundant.refresh_from_db()
+        self.assertEqual(survivor.channel_group_id, self.group.pk)
+        self.assertEqual(redundant.channel_group_id, fourk_group.pk)
         self.assertEqual(set(ChannelStream.objects.values_list("channel_id", "stream_id")), before_links)
 
     def test_snapshot_performance_with_80_independent_name_candidates(self):

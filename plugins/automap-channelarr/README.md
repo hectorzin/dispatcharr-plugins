@@ -323,6 +323,19 @@ dependency and profile checks, stream-preservation checks, and transactional
 revalidation. Establishing that two channels represent the same service does
 not bypass those operational safeguards.
 
+In `epg_identity_name`, proven EPG identities are compared across all source
+groups included in the channel Rules. When one identity appears in multiple
+rules, the first rule in textual configuration order owns the resulting
+channel; its configured destination and number block win regardless of the
+rules' start numbers or group names. All streams for that identity are
+attached to that channel. An existing channel number is kept when compatible
+with the winning block; otherwise the channel is moved to a free number in the
+block. Identities found only in later rules remain in those rules' destinations.
+Groups outside the configured Rules are outside this cross-group scope.
+This behavior applies only to `epg_identity_name`; other grouping modes retain
+their existing per-rule behavior. Rule priority selects the channel's
+destination and does not change stream failover order.
+
 ## Actions
 
 - **Run Now** - apply the rules immediately (asks for confirmation).

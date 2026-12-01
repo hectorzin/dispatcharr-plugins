@@ -59,6 +59,286 @@ def grouped(streams, name_only_marker=...):
 
 
 class GroupingModeTests(unittest.TestCase):
+    def test_epg_identity_across_rules_uses_textual_priority_not_start_number(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 5000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("schedule_equivalent", ("guide-a", "guide-b"))
+        result = plan(config, Snapshot(
+            streams={
+                (None, "SPORT"): (StreamInfo(1, "DAZN F1", "guide-a", epg_identity=identity),),
+                (None, "4K"): (StreamInfo(2, "Completely Different F1", "guide-b", epg_identity=identity),),
+            },
+            group_ids={"SPORT": 10, "4K": 20},
+        ), MappingState(), datetime.now(timezone.utc))
+        created = [action for action in result.actions if isinstance(action, CreateChannel)]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].group_name, "SPORT")
+        self.assertEqual(set(created[0].stream_ids), {1, 2})
+
+    def test_epg_identity_priority_changes_when_rule_order_is_reversed(self):
+        identity = ("tvg_id", "same-guide")
+        for rules, winner in (("TDT = 1000\n4K = 3000", "TDT"),
+                              ("4K = 3000\nTDT = 1000", "4K")):
+            config, errors, _warnings = load_config({
+                "rules": rules, "grouping_mode": "epg_identity_name",
+            }, set())
+            self.assertFalse(errors)
+            result = plan(config, Snapshot(
+                streams={
+                    (None, "TDT"): (StreamInfo(1, "Antena 3", "same-guide", epg_identity=identity),),
+                    (None, "4K"): (StreamInfo(2, "A3 UHD", "same-guide", epg_identity=identity),),
+                },
+                group_ids={"TDT": 10, "4K": 20},
+            ), MappingState(), datetime.now(timezone.utc))
+            created = [action for action in result.actions if isinstance(action, CreateChannel)]
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].group_name, winner)
+
+    def test_cross_rule_identity_fuses_owned_channels_into_first_rule_group(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 100\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("schedule_equivalent", ("guide-a", "guide-b"))
+        channels = {
+            1: ChannelInfo(1, "sport-uuid", "DAZN F1", 100, 10,
+                           epg_data_id=51, epg_identity=identity),
+            2: ChannelInfo(2, "4k-uuid", "F1 UHD", 3000, 20,
+                           epg_data_id=52, epg_identity=identity),
+        }
+        state = MappingState().remember(config.rules[0].pool_id, "old-sport", "sport-uuid")
+        state = state.remember(config.rules[1].pool_id, "old-4k", "4k-uuid")
+        result = plan(config, Snapshot(
+            streams={
+                (None, "SPORT"): (StreamInfo(11, "DAZN F1", "guide-a", epg_identity=identity),),
+                (None, "4K"): (StreamInfo(22, "F1 UHD", "guide-b", epg_identity=identity),),
+            },
+            group_ids={"SPORT": 10, "4K": 20},
+            channels=channels,
+            links={1: (11,), 2: (22,)},
+        ), state, datetime.now(timezone.utc))
+        merges = [action for action in result.actions if isinstance(action, MergeChannels)]
+        self.assertEqual(len(merges), 1)
+        self.assertEqual(merges[0].survivor_id, 1)
+        self.assertEqual(merges[0].redundant_id, 2)
+        self.assertEqual(merges[0].group_id, 10)
+        self.assertEqual(set(merges[0].stream_ids), {11, 22})
+
+    def test_existing_secondary_only_channel_moves_to_winning_group_and_number_block(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 5000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("tvg_id", "native-guide")
+        state = MappingState().remember(config.rules[1].pool_id, "old-4k", "existing-uuid")
+        result = plan(config, Snapshot(
+            streams={
+                (None, "SPORT"): (StreamInfo(11, "DAZN F1", "provider-a", epg_identity=identity),),
+                (None, "4K"): (StreamInfo(22, "F1 UHD", "provider-b", epg_identity=identity),),
+            },
+            group_ids={"SPORT": 10, "4K": 20},
+            channels={6: ChannelInfo(
+                6, "existing-uuid", "F1 UHD", 3000, 20,
+                tvg_id="channel-private-id", epg_data_id=99,
+                epg_identity=identity,
+            )},
+            links={6: (11, 22)},
+        ), state, datetime.now(timezone.utc))
+        updates = [action for action in result.actions if isinstance(action, UpdateChannel)]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0].channel_id, 6)
+        self.assertEqual(updates[0].group_id, 10)
+        self.assertEqual(updates[0].fields["channel_group"], 10)
+        self.assertEqual(updates[0].fields["channel_number"], 5000)
+        self.assertEqual(set(updates[0].stream_ids), {11, 22})
+
+    def test_exact_four_destination_blocks_follow_textual_identity_priority(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 1\nTDT = 1000\nCINE = 2000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("tvg_id", "shared-service")
+        result = plan(config, Snapshot(
+            streams={
+                (None, "SPORT"): (StreamInfo(1, "Shared SPORT", "shared-service", epg_identity=identity),),
+                (None, "TDT"): (StreamInfo(2, "Shared TDT", "shared-service", epg_identity=identity),),
+                (None, "CINE"): (StreamInfo(3, "Shared CINE", "shared-service", epg_identity=identity),),
+                (None, "4K"): (StreamInfo(4, "Shared UHD", "shared-service", epg_identity=identity),),
+            },
+            group_ids={"SPORT": 10, "TDT": 20, "CINE": 30, "4K": 40},
+        ), MappingState(), datetime.now(timezone.utc))
+        created = [action for action in result.actions if isinstance(action, CreateChannel)]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].group_name, "SPORT")
+        self.assertEqual(created[0].number, 1)
+        self.assertEqual(set(created[0].stream_ids), {1, 2, 3, 4})
+
+    def test_existing_channel_only_in_4k_stays_in_4k_without_earlier_identity(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 1\nTDT = 1000\nCINE = 2000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("tvg_id", "exclusive-4k")
+        state = MappingState().remember(config.rules[3].pool_id, "owned-4k", "4k-uuid")
+        result = plan(config, Snapshot(
+            streams={(None, "4K"): (
+                StreamInfo(4, "Exclusive UHD", "exclusive-4k", epg_identity=identity),
+            )},
+            group_ids={"SPORT": 10, "TDT": 20, "CINE": 30, "4K": 40},
+            channels={4: ChannelInfo(
+                4, "4k-uuid", "Exclusive UHD", 3000, 40,
+                epg_data_id=44, epg_identity=identity,
+            )},
+            links={4: (4,)},
+        ), state, datetime.now(timezone.utc))
+        updates = [action for action in result.actions if isinstance(action, UpdateChannel)]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0].group_id, 40)
+        self.assertEqual(updates[0].number, 3000)
+        self.assertFalse(any(
+            isinstance(action, (MergeChannels, DeleteChannel))
+            and getattr(action, "redundant_id", getattr(action, "channel_id", None)) == 4
+            for action in result.actions
+        ))
+
+    def test_cross_rule_rehome_skips_occupied_number_without_collision(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 5000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("tvg_id", "shared-guide")
+        state = MappingState().remember(config.rules[1].pool_id, "owned-4k", "existing-uuid")
+        result = plan(config, Snapshot(
+            streams={
+                (None, "SPORT"): (StreamInfo(11, "Sports One", "shared-guide", epg_identity=identity),),
+                (None, "4K"): (StreamInfo(22, "Sports One UHD", "shared-guide", epg_identity=identity),),
+            },
+            group_ids={"SPORT": 10, "4K": 20},
+            channels={
+                6: ChannelInfo(
+                    6, "existing-uuid", "Sports One UHD", 3000, 20,
+                    epg_data_id=99, epg_identity=identity,
+                ),
+                7: ChannelInfo(7, "Foreign channel", "Other", 5000, 10),
+            },
+            links={6: (11, 22)},
+        ), state, datetime.now(timezone.utc))
+        updates = [action for action in result.actions if isinstance(action, UpdateChannel)]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0].group_id, 10)
+        self.assertEqual(updates[0].fields["channel_number"], 5001)
+        self.assertNotEqual(updates[0].fields["channel_number"], 5000)
+
+    def test_channel_in_unconfigured_group_is_outside_cross_rule_fusion_scope(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 1\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("tvg_id", "outside-scope")
+        result = plan(config, Snapshot(
+            streams={(None, "SPORT"): (
+                StreamInfo(11, "Sports One", "outside-scope", epg_identity=identity),
+            )},
+            group_ids={"SPORT": 10, "4K": 20},
+            channels={9: ChannelInfo(
+                9, "unconfigured-uuid", "Sports One UHD", 9000, 99,
+                epg_data_id=99, epg_identity=identity,
+            )},
+            links={9: ()},
+        ), MappingState(), datetime.now(timezone.utc))
+        self.assertFalse(any(
+            isinstance(action, (UpdateChannel, MergeChannels, DeleteChannel))
+            and (
+                getattr(action, "channel_id", None) == 9
+                or getattr(action, "survivor_id", None) == 9
+                or getattr(action, "redundant_id", None) == 9
+            )
+            for action in result.actions
+        ))
+
+    def test_cross_rule_fusion_keeps_dependency_blockers_active(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 5000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("tvg_id", "dependency-protected")
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "owned-sport", "sport-uuid")
+            .remember(config.rules[1].pool_id, "owned-4k", "4k-uuid")
+        )
+        result = plan(config, Snapshot(
+            streams={
+                (None, "SPORT"): (StreamInfo(11, "Sports One", "dependency-protected", epg_identity=identity),),
+                (None, "4K"): (StreamInfo(22, "Sports One UHD", "dependency-protected", epg_identity=identity),),
+            },
+            group_ids={"SPORT": 10, "4K": 20},
+            channels={
+                1: ChannelInfo(1, "sport-uuid", "Sports One", 5000, 10,
+                               epg_data_id=11, epg_identity=identity),
+                2: ChannelInfo(2, "4k-uuid", "Sports One UHD", 3000, 20,
+                               epg_data_id=22, epg_identity=identity),
+            },
+            links={1: (11,), 2: (22,)},
+            fusion_blockers={2: ("recording dependency",)},
+        ), state, datetime.now(timezone.utc))
+        self.assertFalse(any(isinstance(action, MergeChannels) for action in result.actions))
+        self.assertFalse(any(
+            isinstance(action, DeleteChannel) and action.channel_id == 2
+            for action in result.actions
+        ))
+
+    def test_cross_rule_contradictory_epg_identities_remain_separate(self):
+        config, errors, _warnings = load_config({
+            "rules": "CINE = 2000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        result = plan(config, Snapshot(
+            streams={
+                (None, "CINE"): (StreamInfo(1, "M+ Accion", "guide-a", epg_identity=("id", "a")),),
+                (None, "4K"): (StreamInfo(2, "M+ Accion UHD", "guide-b", epg_identity=("id", "b")),),
+            },
+            group_ids={"CINE": 10, "4K": 20},
+        ), MappingState(), datetime.now(timezone.utc))
+        created = [action for action in result.actions if isinstance(action, CreateChannel)]
+        self.assertEqual({action.group_name for action in created}, {"CINE", "4K"})
+        self.assertEqual(len(created), 2)
+
+    def test_epg_identity_cross_rule_combination_keeps_exclusive_secondary_entry(self):
+        config, errors, _warnings = load_config({
+            "rules": "TDT = 1000\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("tvg_id", "antena3")
+        result = plan(config, Snapshot(
+            streams={
+                (None, "TDT"): (StreamInfo(1, "Antena 3", "antena3", epg_identity=identity),),
+                (None, "4K"): (
+                    StreamInfo(2, "A3 UHD", "antena3", epg_identity=identity),
+                    StreamInfo(3, "Solo 4K Service", "other", epg_identity=("tvg_id", "solo")),
+                ),
+            },
+            group_ids={"TDT": 10, "4K": 20},
+        ), MappingState(), datetime.now(timezone.utc))
+        created = [action for action in result.actions if isinstance(action, CreateChannel)]
+        self.assertEqual(len(created), 2)
+        merged = next(action for action in created if set(action.stream_ids) == {1, 2})
+        exclusive = next(action for action in created if action.stream_ids == (3,))
+        self.assertEqual(merged.group_name, "TDT")
+        self.assertEqual(exclusive.group_name, "4K")
+
     def test_epg_identity_equivalence_merges_completely_different_names(self):
         identity = ("schedule_equivalent", ("xml-a", "xml-b"))
         items = build_channel_entries((

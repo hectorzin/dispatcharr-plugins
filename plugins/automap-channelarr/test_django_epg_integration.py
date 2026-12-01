@@ -62,6 +62,223 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             epg_source=self.source, tvg_id="news.two", name="Shared Name",
         )
 
+    def test_proven_epg_identity_routes_cross_group_streams_to_first_rule_and_fuses_transactionally(self):
+        account = M3UAccount.objects.create(name="Cross-rule account")
+        sport_group = ChannelGroup.objects.create(name="Cross SPORT")
+        fourk_group = ChannelGroup.objects.create(name="Cross 4K")
+        for group in (sport_group, fourk_group):
+            ChannelGroupM3UAccount.objects.create(
+                channel_group=group, m3u_account=account, enabled=True,
+                auto_channel_sync=False,
+            )
+        epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="cross-rule-service", name="Native service",
+        )
+        streams = []
+        channels = []
+        for number, name, group, url_suffix in (
+            (5000, "DAZN F1", sport_group, "sport"),
+            (3000, "F1 UHD", fourk_group, "4k"),
+        ):
+            stream = Stream.objects.create(
+                name=name,
+                tvg_id=("provider-sport-id" if url_suffix == "sport" else "provider-4k-id"),
+                m3u_account=account,
+                channel_group=group, url=f"http://example.invalid/cross/{url_suffix}",
+            )
+            channel = Channel.objects.create(
+                channel_number=number, name=name,
+                tvg_id=("channel-sport-id" if url_suffix == "sport" else "channel-4k-id"),
+                epg_data=epg, channel_group=group, user_level=0,
+            )
+            ChannelStream.objects.create(channel=channel, stream=stream, order=0)
+            streams.append(stream)
+            channels.append(channel)
+
+        profile = ChannelProfile.objects.create(name="Cross-rule profile")
+        for channel in channels:
+            membership, _created = ChannelProfileMembership.objects.get_or_create(
+                channel=channel, channel_profile=profile,
+                defaults={"enabled": True},
+            )
+            membership.enabled = True
+            membership.save(update_fields=("enabled",))
+        settings = {
+            "rules": "Cross SPORT = 5000\nCross 4K = 3000",
+            "grouping_mode": "epg_identity_name",
+            "orphan_grace_days": 0,
+        }
+        config, errors, _warnings = load_config(settings, {account.name})
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "existing-sport", str(channels[0].uuid))
+            .remember(config.rules[1].pool_id, "existing-4k", str(channels[1].uuid))
+        )
+
+        with tempfile.TemporaryDirectory(prefix="automap-cross-rule-") as data_dir:
+            state_path = Path(data_dir) / "state.json"
+            save_state(str(state_path), state)
+            context = {
+                "logger": logging.getLogger("automap-cross-rule"),
+                "settings": settings, "data_dir": data_dir,
+            }
+            before_dry = self._fusion_database_state()
+            state_before_dry = state_path.read_bytes()
+            dry = Plugin().run("dry_run", {}, context)
+            self.assertEqual(dry["status"], "success", dry)
+            self.assertEqual(self._fusion_database_state(), before_dry)
+            self.assertEqual(state_path.read_bytes(), state_before_dry)
+
+            applied = Plugin().run("run_now", {}, context)
+            self.assertEqual(applied["status"], "success", applied)
+            channels[0].refresh_from_db()
+            self.assertEqual(channels[0].channel_group_id, sport_group.pk)
+            self.assertEqual(channels[0].channel_number, 5000)
+            self.assertFalse(Channel.objects.filter(pk=channels[1].pk).exists())
+            self.assertEqual(
+                set(ChannelStream.objects.filter(channel=channels[0]).values_list(
+                    "stream_id", flat=True,
+                )),
+                {stream.pk for stream in streams},
+            )
+            self.assertEqual(
+                ChannelProfileMembership.objects.filter(
+                    channel=channels[0], channel_profile=profile, enabled=True,
+                ).count(),
+                1,
+            )
+            after_first = self._fusion_database_state()
+            repeated = Plugin().run("run_now", {}, context)
+            self.assertEqual(repeated["status"], "success", repeated)
+            self.assertEqual(self._fusion_database_state(), after_first)
+
+    def test_existing_secondary_group_channel_is_revalidated_and_moved_to_first_rule(self):
+        account = M3UAccount.objects.create(name="Cross-rule rehome account")
+        sport_group = ChannelGroup.objects.create(name="Rehome SPORT")
+        fourk_group = ChannelGroup.objects.create(name="Rehome 4K")
+        for group in (sport_group, fourk_group):
+            ChannelGroupM3UAccount.objects.create(
+                channel_group=group, m3u_account=account, enabled=True,
+                auto_channel_sync=False,
+            )
+        epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="rehome-native-guide", name="Rehome guide",
+        )
+        streams = [
+            Stream.objects.create(
+                name=name, tvg_id=f"provider-{index}", m3u_account=account,
+                channel_group=group, url=f"http://example.invalid/rehome/{index}",
+            )
+            for index, (name, group) in enumerate((
+                ("DAZN F1", sport_group), ("F1 UHD", fourk_group),
+            ))
+        ]
+        channel = Channel.objects.create(
+            channel_number=3000, name="F1 UHD", tvg_id="channel-private",
+            epg_data=epg, channel_group=fourk_group, user_level=0,
+        )
+        for index, stream in enumerate(streams):
+            ChannelStream.objects.create(channel=channel, stream=stream, order=index)
+        settings = {
+            "rules": "Rehome SPORT = 5000\nRehome 4K = 3000",
+            "grouping_mode": "epg_identity_name",
+            "orphan_grace_days": 0,
+        }
+        config, errors, _warnings = load_config(settings, {account.name})
+        self.assertFalse(errors)
+        state = MappingState().remember(
+            config.rules[1].pool_id, "legacy-4k", str(channel.uuid),
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-cross-rehome-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-cross-rehome"),
+                "settings": settings, "data_dir": data_dir,
+            })
+
+        self.assertEqual(result["status"], "success", result)
+        channel.refresh_from_db()
+        self.assertEqual(channel.channel_group_id, sport_group.pk)
+        self.assertEqual(channel.channel_number, 5000)
+        self.assertEqual(
+            set(ChannelStream.objects.filter(channel=channel).values_list(
+                "stream_id", flat=True,
+            )),
+            {stream.pk for stream in streams},
+        )
+
+    def test_schedule_equivalent_epgs_from_different_rule_groups_share_one_destination(self):
+        account = M3UAccount.objects.create(name="Cross-schedule account")
+        first_group = ChannelGroup.objects.create(name="Cross-schedule first")
+        second_group = ChannelGroup.objects.create(name="Cross-schedule second")
+        third_group = ChannelGroup.objects.create(name="Cross-schedule third")
+        self.source.status = EPGSource.STATUS_SUCCESS
+        self.source.updated_at = django_timezone.now()
+        self.source.save(update_fields=("status", "updated_at"))
+        for group in (first_group, second_group, third_group):
+            ChannelGroupM3UAccount.objects.create(
+                channel_group=group, m3u_account=account, enabled=True,
+                auto_channel_sync=False,
+            )
+        first_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="cross.schedule.a", name="Guide Alpha",
+        )
+        second_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="cross.schedule.b", name="Guide Beta",
+        )
+        third_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="cross.schedule.c", name="Guide Gamma",
+        )
+        now = django_timezone.now().replace(microsecond=0)
+        programs = []
+        for index in range(14):
+            start = now - timedelta(hours=12) + timedelta(hours=2 * index)
+            for epg in (first_epg, second_epg, third_epg):
+                programs.append(ProgramData(
+                    epg=epg, start_time=start, end_time=start + timedelta(hours=2),
+                    title=f"Shared programme {index}",
+                ))
+        ProgramData.objects.bulk_create(programs)
+        streams = tuple(
+            Stream.objects.create(
+                name=name, tvg_id=epg.tvg_id, m3u_account=account,
+                channel_group=group, url=f"http://example.invalid/cross-schedule/{suffix}",
+            )
+            for name, epg, group, suffix in (
+                ("Alpha completely unrelated label", first_epg, first_group, "alpha"),
+                ("Beta unrelated UHD label", second_epg, second_group, "beta"),
+                ("Gamma unrelated service name", third_epg, third_group, "gamma"),
+            )
+        )
+        settings = {
+            "rules": (
+                "Cross-schedule first = 100\nCross-schedule second = 200\n"
+                "Cross-schedule third = 300"
+            ),
+            "grouping_mode": "epg_identity_name",
+            "orphan_grace_days": 0,
+        }
+        with tempfile.TemporaryDirectory(prefix="automap-cross-schedule-") as data_dir:
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-cross-schedule"),
+                "settings": settings, "data_dir": data_dir,
+            })
+
+        self.assertEqual(result["status"], "success", result)
+        created = list(Channel.objects.filter(
+            channel_group=first_group,
+        ))
+        self.assertEqual(len(created), 1)
+        self.assertEqual(Channel.objects.filter(channel_group=second_group).count(), 0)
+        self.assertEqual(Channel.objects.filter(channel_group=third_group).count(), 0)
+        self.assertEqual(
+            set(ChannelStream.objects.filter(channel=created[0]).values_list(
+                "stream_id", flat=True,
+            )),
+            {stream.pk for stream in streams},
+        )
+
     def test_real_xmltv_catalog_keeps_distinct_tvg_identities_and_alias_indexes(self):
         catalog, tvg_index = epg_matching.build_epg_matching_catalog()
         identities = {
