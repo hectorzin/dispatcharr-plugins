@@ -37,7 +37,9 @@ from automap_channelarr.config import load_config  # noqa: E402
 from automap_channelarr.names import build_channel_entries  # noqa: E402
 from automap_channelarr.plugin import Plugin, _read_snapshot  # noqa: E402
 from automap_channelarr.state import MappingState, save_state  # noqa: E402
-from automap_channelarr.epg_equivalence import read_xmltv_schedules  # noqa: E402
+from automap_channelarr.epg_equivalence import (  # noqa: E402
+    compare_schedules, read_xmltv_schedules,
+)
 
 
 def _ensure_database_only_epg_defaults():
@@ -976,7 +978,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                         output.write(
                             f'<programme start="{at.strftime("%Y%m%d%H%M%S %z")}" '
                             f'stop="{stop.strftime("%Y%m%d%H%M%S %z")}" '
-                            f'channel="{channel_id}"><title>Global programme {programme_index}</title></programme>'
+                            f'channel="{channel_id}"><title>Global group '
+                            f'{channel_index // 2} programme {programme_index}</title></programme>'
                         )
                 output.write("</tv>")
             self.source.file_path = str(path)
@@ -1004,6 +1007,58 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                 candidate_groups * 2, candidate_groups, elapsed,
             )
             self.assertLess(elapsed, 30.0)
+
+    def test_global_xmltv_fallback_collapses_40_identical_epgs_to_one_identity(self):
+        epgs = [
+            self._epg(f"identical.clone.{index:02d}", f"Unrelated label {index:02d}")
+            for index in range(40)
+        ]
+        for index, epg in enumerate(epgs):
+            self._stream(f"Provider name {index:02d}", epg.tvg_id)
+
+        now = timezone.now().replace(microsecond=0)
+        start = now - timedelta(hours=2)
+        with tempfile.TemporaryDirectory(prefix="automap-identical-xmltv-") as directory:
+            path = Path(directory) / "identical.xml"
+            with path.open("w", encoding="utf-8") as output:
+                output.write('<?xml version="1.0" encoding="UTF-8"?><tv>')
+                for epg in epgs:
+                    output.write(f'<channel id="{epg.tvg_id}"><display-name>{epg.name}</display-name></channel>')
+                for epg in epgs:
+                    for index in range(36):
+                        at = start + timedelta(hours=index)
+                        stop = at + timedelta(hours=1)
+                        output.write(
+                            f'<programme start="{at.strftime("%Y%m%d%H%M%S %z")}" '
+                            f'stop="{stop.strftime("%Y%m%d%H%M%S %z")}" '
+                            f'channel="{epg.tvg_id}"><title>Identical programme {index}</title></programme>'
+                        )
+                output.write("</tv>")
+            self.source.file_path = str(path)
+            self.source.updated_at = timezone.now()
+            self.source.status = EPGSource.STATUS_SUCCESS
+            self.source.save(update_fields=["file_path", "updated_at", "status"])
+
+            with (
+                patch(
+                    "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                    wraps=read_xmltv_schedules,
+                ) as parse_file,
+                patch(
+                    "automap_channelarr.epg_equivalence.compare_schedules",
+                    wraps=compare_schedules,
+                ) as compare,
+            ):
+                snapshot, _config = self._snapshot()
+
+        streams = snapshot.streams[(None, self.group.name)]
+        identities = {stream.epg_identity for stream in streams}
+        self.assertEqual(len(streams), 40)
+        self.assertEqual(len(identities), 1)
+        self.assertEqual(parse_file.call_count, 1)
+        # One representative comparison for the DB's empty schedules, then
+        # one for the local XMLTV evidence; never 40*39/2 pair checks.
+        self.assertEqual(compare.call_count, 2)
 
 
 

@@ -15,6 +15,7 @@ from epg_equivalence import (
     UNKNOWN,
     ScheduleComparison,
     _BoundedReader,
+    _schedule_candidate_pairs,
     _validate_zip_directory,
     compare_schedules,
     compare_tvg_id_pairs,
@@ -117,6 +118,127 @@ class ScheduleEquivalenceTests(unittest.TestCase):
         ]
         self.assertEqual(compare_schedules(left, right, self.now).result, EQUIVALENT)
 
+    def test_identical_current_and_future_schedule_ignores_extra_history(self):
+        future = [
+            {
+                "start_time": self.now + timedelta(hours=2 * index),
+                "end_time": self.now + timedelta(hours=2 * (index + 1)),
+                "title": f"Future programme {index}",
+            }
+            for index in range(14)
+        ]
+        history = [
+            {
+                "start_time": self.now - timedelta(hours=18) + timedelta(hours=2 * index),
+                "end_time": self.now - timedelta(hours=16) + timedelta(hours=2 * index),
+                "title": f"Historical programme {index}",
+            }
+            for index in range(9)
+        ]
+        history.extend(future)
+        result = compare_schedules(history, future, self.now)
+        self.assertEqual(result.result, EQUIVALENT)
+
+    def test_schedule_absence_is_not_a_contradiction(self):
+        partial = self.baseline[:9]
+        result = compare_schedules(self.baseline, partial, self.now)
+        self.assertNotEqual(result.result, DIFFERENT)
+
+    def test_shared_time_with_different_programme_is_a_contradiction(self):
+        result = compare_schedules(
+            self.baseline, schedule(self.now, changed=6), self.now,
+        )
+        self.assertEqual(result.result, DIFFERENT)
+
+    def test_candidate_index_counts_repeated_title_occurrences(self):
+        left = [
+            {
+                "start_time": self.now - timedelta(hours=12) + timedelta(hours=2 * index),
+                "end_time": self.now - timedelta(hours=10) + timedelta(hours=2 * index),
+                "title": f"Show {index % 3}",
+            }
+            for index in range(14)
+        ]
+        right = [
+            {
+                **row,
+                "start_time": row["start_time"] + timedelta(seconds=30),
+                "end_time": row["end_time"] + timedelta(seconds=30),
+            }
+            for row in left
+        ]
+        self.assertEqual(compare_schedules(left, right, self.now).result, EQUIVALENT)
+        self.assertEqual(
+            _schedule_candidate_pairs((("daznlaliga.es", "daznli"),),
+                                      {"daznlaliga.es": left, "daznli": right}, self.now),
+            {("daznlaliga.es", "daznli")},
+        )
+
+    def test_512_identical_epgs_use_one_representative_comparison(self):
+        ids = tuple(f"clone.{index:03d}" for index in range(512))
+        catalog = {
+            tvg_id: {"id": index, "tvg_id": tvg_id, "epg_source_id": 1}
+            for index, tvg_id in enumerate(ids)
+        }
+        identical = schedule(self.now)
+        schedules = {tvg_id: identical for tvg_id in ids}
+        with (
+            patch("epg_equivalence._load_database_schedules",
+                  return_value=(schedules, {})),
+            patch("epg_equivalence._load_local_xmltv_schedules",
+                  return_value=({}, set())),
+            patch("epg_equivalence.compare_schedules",
+                  wraps=compare_schedules) as compare,
+        ):
+            identities = compare_tvg_id_pairs((ids,), catalog, self.now)
+        self.assertEqual(len(set(identities.values())), 1)
+        self.assertEqual(len(identities), 512)
+        self.assertEqual(compare.call_count, 1)
+
+    def test_equivalent_schedules_with_extra_history_remain_candidates(self):
+        future = [
+            {
+                "start_time": self.now + timedelta(hours=2 * index),
+                "end_time": self.now + timedelta(hours=2 * (index + 1)),
+                "title": f"Future programme {index}",
+            }
+            for index in range(14)
+        ]
+        history = [
+            {
+                "start_time": self.now - timedelta(hours=18) + timedelta(hours=2 * index),
+                "end_time": self.now - timedelta(hours=16) + timedelta(hours=2 * index),
+                "title": f"Old programme {index}",
+            }
+            for index in range(9)
+        ]
+        with (
+            patch(
+                "epg_equivalence._load_database_schedules",
+                return_value=({"first": history + future, "second": future}, {}),
+            ),
+            patch("epg_equivalence._load_local_xmltv_schedules", return_value=({}, set())),
+        ):
+            identities = compare_tvg_id_pairs(
+                (("first", "second"),),
+                {
+                    "first": {"id": 1, "tvg_id": "first", "epg_source_id": 1},
+                    "second": {"id": 2, "tvg_id": "second", "epg_source_id": 1},
+                },
+                self.now,
+            )
+        self.assertEqual(set(identities.values()), {("schedule_equivalent", ("first", "second"))})
+
+    def test_partial_conflict_remains_an_edge_contradiction(self):
+        left = schedule(self.now)
+        right = schedule(self.now, changed=6)
+        self.assertEqual(compare_schedules(left, right, self.now).result, DIFFERENT)
+        self.assertEqual(
+            _schedule_candidate_pairs((("first.id", "second.id"),),
+                                      {"first.id": left, "second.id": right}, self.now),
+            {("first.id", "second.id")},
+        )
+
     def test_overlapping_pairwise_classes_are_not_closed_transitively(self):
         fake_rows = {
             key: {"id": index, "tvg_id": key, "epg_source_id": 1}
@@ -129,10 +251,23 @@ class ScheduleEquivalenceTests(unittest.TestCase):
         }
 
         def compare(left, right, _now):
-            key = tuple(sorted((left[0]["title"], right[0]["title"])))
+            left_id, right_id = left[-1]["title"], right[-1]["title"]
+            if left_id == right_id:
+                return ScheduleComparison(EQUIVALENT, "same representative")
+            key = tuple(sorted((left_id, right_id)))
             return ScheduleComparison(pair_results[key], "fixture")
 
-        fake_schedules = {key: [{"title": key}] for key in fake_rows}
+        fake_schedules = {
+            key: [
+                {
+                    "start_time": self.now - timedelta(hours=12) + timedelta(hours=2 * index),
+                    "end_time": self.now - timedelta(hours=10) + timedelta(hours=2 * index),
+                    "title": key if index == 13 else "Common programme",
+                }
+                for index in range(14)
+            ]
+            for key in fake_rows
+        }
         with (
             patch("epg_equivalence._load_database_schedules", return_value=(fake_schedules, {})),
             patch("epg_equivalence._load_local_xmltv_schedules", return_value=({}, set())),

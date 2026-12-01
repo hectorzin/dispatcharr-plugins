@@ -297,14 +297,25 @@ is an architectural invariant for future changes to the plugin:
 1. Channels assigned the same EPG entry have the same channel identity.
 2. Channels assigned different EPG entries have the same channel identity only
    when their schedules are demonstrably equivalent.
-3. Once either assigned-EPG rule establishes identity, secondary inferences
-   from names, original TVG-IDs, stream names or TVG-IDs, resolutions, or IPTV
-   providers cannot invalidate it.
-4. Contradictory schedules, or different assigned EPG entries without proven
-   schedule equivalence, do not authorize a fusion. Similar names alone are
-   insufficient.
+3. EPG assignments are compared across the complete mapping target, regardless
+   of channel name. Once a shared assignment or equivalent schedule establishes
+   identity, names, original TVG-IDs, stream names or TVG-IDs, numeric suffixes,
+   resolutions, and IPTV providers can never invalidate it. The name is only a
+   secondary identity mechanism when assigned-EPG evidence is insufficient.
+4. A missing programme or different schedule coverage is not a contradiction.
+   Contradiction requires incompatible programmes scheduled over shared time.
+   Different assigned EPG entries without proven schedule equivalence do not
+   authorize a fusion. Similar names alone are insufficient.
 5. If no EPG entry is assigned, the mode falls back to its secondary identity
    resolution mechanisms, retaining their ambiguity and conflict protections.
+
+Schedule-candidate indexing is only a performance optimization. It uses
+normalized programme occurrences as a safe superset filter and collapses
+exactly identical bounded schedules into one representative. It never uses
+channel names, TVG-IDs, providers, resolutions, or unique-title thresholds to
+reject a pair that the schedule comparator could prove equivalent. Distinct
+schedule representatives are evaluated pairwise; approximate equivalence is
+never inferred transitively.
 
 Identity evidence and permission to change data are separate decisions. A
 candidate fusion must still pass channel ownership and mapping-scope checks,

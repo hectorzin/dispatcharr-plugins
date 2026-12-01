@@ -381,7 +381,7 @@ def _read_snapshot(config):
 def _schedule_identity_candidates(
     config, rules, group_ids, streams, channel_rows, catalog, epg_by_tvg_id,
 ):
-    """Collect TVG IDs only within configured target/name candidate groups."""
+    """Collect assigned EPG IDs within mapping targets, independent of names."""
     from collections import defaultdict
 
     epg_tvg_by_id = {
@@ -396,15 +396,12 @@ def _schedule_identity_candidates(
     candidates = defaultdict(set)
 
     def add_candidate(target_id, name, tvg_id):
-        if target_id is None or not isinstance(name, str):
+        if target_id is None:
             return
         tvg_id = valid_tvg_id(tvg_id)
         if not tvg_id or tvg_id not in epg_by_tvg_id:
             return
-        cleaned = clean_display_name(name, config.token_re)
-        name_key = normalize_name_only_key(cleaned)
-        if name_key:
-            candidates[(target_id, name_key)].add(tvg_id)
+        candidates[target_id].add(tvg_id)
 
     for rule in rules:
         target_name = rule.target or (rule.groups[0][1] if rule.groups else None)
@@ -421,10 +418,10 @@ def _schedule_identity_candidates(
             row["channel_group_id"], row.get("name"),
             epg_tvg_by_id.get(row.get("epg_data_id")),
         )
-    return tuple(
-        ids for ids in candidates.values()
-        if len(ids) > 1
-    )
+    # One target is the complete mapping scope. The schedule comparator builds
+    # a sparse fingerprint index before comparing pairs, so this avoids both
+    # name-based misses and a blind all-pairs schedule scan.
+    return tuple(ids for ids in candidates.values() if len(ids) > 1)
 
 
 def _profile_memberships(channel_ids):

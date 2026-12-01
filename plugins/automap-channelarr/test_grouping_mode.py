@@ -59,6 +59,16 @@ def grouped(streams, name_only_marker=...):
 
 
 class GroupingModeTests(unittest.TestCase):
+    def test_epg_identity_equivalence_merges_completely_different_names(self):
+        identity = ("schedule_equivalent", ("xml-a", "xml-b"))
+        items = build_channel_entries((
+            StreamInfo(1, "DAZN LALIGA", "xml-a", epg_identity=identity),
+            StreamInfo(2, "Completely Different Service 235", "xml-b",
+                       epg_identity=identity),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 1)
+        self.assertEqual({s.id for s in items[0].streams}, {1, 2})
+
     def test_epg_identity_groups_different_names_with_the_same_native_tvg_id(self):
         items = build_channel_entries((
             StreamInfo(1, "DAZN MOTO", "movistarplus.dazmot",

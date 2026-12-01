@@ -45,10 +45,13 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.source = EPGSource.objects.create(
             name="Automap integration XMLTV", source_type="xmltv", priority=10,
         )
-        EPGData.objects.create(
-            epg_source=self.source, tvg_id="movistarplus.dazmot", name="DAZN MOTO",
-            alternative_names=["Moto GP Live"],
-        )
+        moto_defaults = {
+            "epg_source": self.source, "tvg_id": "movistarplus.dazmot",
+            "name": "DAZN MOTO",
+        }
+        if "alternative_names" in {field.name for field in EPGData._meta.fields}:
+            moto_defaults["alternative_names"] = ["Moto GP Live"]
+        EPGData.objects.create(**moto_defaults)
         EPGData.objects.create(
             epg_source=self.source, tvg_id="dazn.motogp.full", name="DAZN MOTO GP FULL",
         )
@@ -329,6 +332,213 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             self.assertEqual(second["status"], "success", second)
             self.assertEqual(self._fusion_database_state(), after_first)
             self.assertEqual(state_path.read_bytes(), state_after_first)
+
+    def test_production_dazn_laliga_5_and_6_merge_despite_names_ids_and_history(self):
+        account = M3UAccount.objects.create(name="DAZN LALIGA production account")
+        group = ChannelGroup.objects.create(name="DAZN LALIGA production source")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        self.source.status = EPGSource.STATUS_SUCCESS
+        self.source.updated_at = django_timezone.now()
+        self.source.save(update_fields=("status", "updated_at"))
+        first_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="daznlaliga.es", name="DAZN LALIGA",
+        )
+        second_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="daznli", name="DAZN LALIGA 235",
+        )
+        now = django_timezone.now().replace(microsecond=0)
+        shared_start = now - timedelta(hours=2)
+        programs = []
+        for index in range(36):
+            start = shared_start + timedelta(hours=index)
+            for epg in (first_epg, second_epg):
+                programs.append(ProgramData(
+                    epg=epg, start_time=start, end_time=start + timedelta(hours=1),
+                    title=f"LALIGA programme {index:02d}",
+                ))
+        for index in range(8):
+            start = shared_start - timedelta(hours=8 - index)
+            programs.append(ProgramData(
+                epg=first_epg, start_time=start, end_time=start + timedelta(hours=1),
+                title=f"Historical programme {index:02d}",
+            ))
+        ProgramData.objects.bulk_create(programs)
+
+        first_channel = Channel.objects.create(
+            channel_number=5, name="DAZN LALIGA", tvg_id="provider.laliga.main",
+            epg_data=first_epg, channel_group=group, user_level=0,
+        )
+        second_channel = Channel.objects.create(
+            channel_number=6, name="DAZN LALIGA 235", tvg_id="provider.laliga.235",
+            epg_data=second_epg, channel_group=group, user_level=0,
+        )
+        streams = []
+        stream_specs = (
+            (first_channel, "DAZN LALIGA FHD", "provider.a.laliga"),
+            (first_channel, "Mirror Liga UHD", "provider.b.laliga"),
+            (second_channel, "DAZN LALIGA 235 HD", "provider.a.laliga235"),
+            (second_channel, "Mirror Liga 235 4K", "provider.b.laliga235"),
+        )
+        for index, (channel, name, tvg_id) in enumerate(stream_specs):
+            stream = Stream.objects.create(
+                name=name, tvg_id=tvg_id, m3u_account=account,
+                channel_group=group,
+                url=f"http://example.invalid/dazn-laliga/{index}",
+            )
+            streams.append(stream)
+            ChannelStream.objects.create(channel=channel, stream=stream, order=index)
+
+        profile = ChannelProfile.objects.create(name="DAZN LALIGA shared profile")
+        for channel in (first_channel, second_channel):
+            membership, _created = ChannelProfileMembership.objects.get_or_create(
+                channel=channel, channel_profile=profile,
+                defaults={"enabled": True},
+            )
+            membership.enabled = True
+            membership.save(update_fields=("enabled",))
+        settings = {
+            "rules": f"{group.name} = 5",
+            "grouping_mode": "epg_identity_name",
+            "orphan_grace_days": 0,
+        }
+        config, errors, _warnings = load_config(settings, {account.name})
+        self.assertFalse(errors)
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "legacy-laliga", str(first_channel.uuid))
+            .remember(config.rules[0].pool_id, "legacy-laliga-235", str(second_channel.uuid))
+        )
+
+        with tempfile.TemporaryDirectory(prefix="automap-dazn-laliga-production-") as data_dir:
+            state_path = Path(data_dir) / "state.json"
+            save_state(str(state_path), state)
+            state_before_dry = state_path.read_bytes()
+            logger = logging.getLogger("automap-dazn-laliga-production")
+            before_dry = self._fusion_database_state()
+            with self.assertLogs(logger, level="INFO") as captured:
+                dry = Plugin().run("dry_run", {}, {
+                    "logger": logger, "settings": settings, "data_dir": data_dir,
+                })
+            self.assertEqual(dry["status"], "success", dry)
+            self.assertIn("would merge channel #6", "\n".join(captured.output))
+            self.assertEqual(self._fusion_database_state(), before_dry)
+            self.assertEqual(state_path.read_bytes(), state_before_dry)
+
+            applied = Plugin().run("run_now", {}, {
+                "logger": logger, "settings": settings, "data_dir": data_dir,
+            })
+            self.assertEqual(applied["status"], "success", applied)
+            first_channel.refresh_from_db()
+            self.assertEqual(first_channel.channel_number, 5)
+            self.assertFalse(Channel.objects.filter(pk=second_channel.pk).exists())
+            linked = list(ChannelStream.objects.filter(
+                channel=first_channel,
+            ).order_by("order").values_list("stream_id", flat=True))
+            self.assertEqual(set(linked), {stream.pk for stream in streams})
+            self.assertEqual(len(linked), 4)
+            self.assertEqual(
+                ChannelProfileMembership.objects.filter(
+                    channel=first_channel, channel_profile=profile, enabled=True,
+                ).count(),
+                1,
+            )
+            after_first = self._fusion_database_state()
+            second_run = Plugin().run("run_now", {}, {
+                "logger": logger, "settings": settings, "data_dir": data_dir,
+            })
+            self.assertEqual(second_run["status"], "success", second_run)
+            self.assertEqual(self._fusion_database_state(), after_first)
+
+    def test_production_dazn_basketball_2_and_3_with_different_games_stay_separate(self):
+        account = M3UAccount.objects.create(name="DAZN basketball account")
+        group = ChannelGroup.objects.create(name="DAZN basketball source")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        self.source.status = EPGSource.STATUS_SUCCESS
+        self.source.updated_at = django_timezone.now()
+        self.source.save(update_fields=("status", "updated_at"))
+        first_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="dazn-basketball-2",
+            name="DAZN Baloncesto 2",
+        )
+        second_epg = EPGData.objects.create(
+            epg_source=self.source, tvg_id="dazn-basketball-3",
+            name="DAZN Baloncesto 3",
+        )
+        start = django_timezone.now() - timedelta(hours=12)
+        rows = []
+        for index in range(14):
+            at = start + timedelta(hours=2 * index)
+            first_title = "Bilbao Basket - UCAM Murcia" if index == 6 else f"Shared studio {index}"
+            second_title = (
+                "Fundación CB Canarias - Casademont Zaragoza"
+                if index == 6 else f"Shared studio {index}"
+            )
+            for epg, title in ((first_epg, first_title), (second_epg, second_title)):
+                rows.append(ProgramData(
+                    epg=epg, start_time=at, end_time=at + timedelta(hours=2),
+                    title=title,
+                ))
+        ProgramData.objects.bulk_create(rows)
+
+        channels = []
+        streams = []
+        for index, (name, epg) in enumerate((
+            ("DAZN Baloncesto 2", first_epg),
+            ("DAZN Baloncesto 3", second_epg),
+        )):
+            stream = Stream.objects.create(
+                name=name, tvg_id=epg.tvg_id, m3u_account=account,
+                channel_group=group,
+                url=f"http://example.invalid/dazn-basketball/{index}",
+            )
+            channel = Channel.objects.create(
+                channel_number=index + 2, name=name, tvg_id=epg.tvg_id,
+                epg_data=epg, channel_group=group, user_level=0,
+            )
+            ChannelStream.objects.create(channel=channel, stream=stream, order=0)
+            channels.append(channel)
+            streams.append(stream)
+        settings = {
+            "rules": f"{group.name} = 2",
+            "grouping_mode": "epg_identity_name",
+            "orphan_grace_days": 0,
+        }
+        config, errors, _warnings = load_config(settings, {account.name})
+        self.assertFalse(errors)
+        state = MappingState()
+        for key, channel in zip(("basketball-2", "basketball-3"), channels):
+            state = state.remember(config.rules[0].pool_id, key, str(channel.uuid))
+
+        with tempfile.TemporaryDirectory(prefix="automap-dazn-basketball-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-dazn-basketball"),
+                "settings": settings, "data_dir": data_dir,
+            })
+
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(
+            set(Channel.objects.filter(channel_group=group).values_list("pk", flat=True)),
+            {channel.pk for channel in channels},
+        )
+        self.assertEqual(
+            set(ChannelStream.objects.filter(channel__in=channels).values_list("stream_id", flat=True)),
+            {stream.pk for stream in streams},
+        )
+        from automap_channelarr.epg_equivalence import compare_schedules
+        first_rows = list(ProgramData.objects.filter(epg=first_epg).order_by("start_time").values(
+            "start_time", "end_time", "title",
+        ))
+        second_rows = list(ProgramData.objects.filter(epg=second_epg).order_by("start_time").values(
+            "start_time", "end_time", "title",
+        ))
+        self.assertEqual(compare_schedules(first_rows, second_rows, django_timezone.now()).result, "different")
 
     def test_same_assigned_epg_overrides_conflicting_42_stream_identities(self):
         account = M3UAccount.objects.create(name="Conflicting 42 stream account")
