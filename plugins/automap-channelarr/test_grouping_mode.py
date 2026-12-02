@@ -359,17 +359,62 @@ class GroupingModeTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual({s.id for s in items[0].streams}, {1, 2})
 
-    def test_epg_identity_preserves_name_group_despite_missing_and_conflicting_ids(self):
+    def test_epg_identity_groups_by_identity_despite_ambiguous_names(self):
         items = build_channel_entries((
             StreamInfo(1, "Same HD", "id-a", epg_identity=("id", "a")),
             StreamInfo(2, "Same HD", "id-b", epg_identity=("id", "b")),
             StreamInfo(3, "No EPG HD"),
             StreamInfo(4, "No EPG"),
         ), make_config(grouping_mode="epg_identity_name"))
-        self.assertEqual(len(items), 2)
-        same_name = next(item for item in items if item.name == "Same")
-        self.assertEqual({stream.id for stream in same_name.streams}, {1, 2})
-        self.assertIsNone(same_name.epg_identity)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(
+            {item.epg_identity: {stream.id for stream in item.streams}
+             for item in items if item.epg_identity},
+            {("id", "a"): {1}, ("id", "b"): {2}},
+        )
+        unidentified = next(item for item in items if item.epg_identity is None)
+        self.assertEqual({stream.id for stream in unidentified.streams}, {3, 4})
+
+    def test_epg_identity_merges_different_names_and_tvg_ids_inside_configured_groups(self):
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 100\n4K = 3000",
+            "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        identity = ("schedule_equivalent", ("guide-a", "guide-b"))
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "old-sport", "sport-uuid")
+            .remember(config.rules[1].pool_id, "old-4k", "4k-uuid")
+        )
+        result = plan(config, Snapshot(
+            streams={
+                (None, "SPORT"): (StreamInfo(
+                    11, "Sports One HD", "provider-guide-a", epg_identity=identity,
+                ),),
+                (None, "4K"): (StreamInfo(
+                    22, "Completely Different Service UHD", "provider-guide-b",
+                    epg_identity=identity,
+                ),),
+            },
+            group_ids={"SPORT": 10, "4K": 20},
+            channels={
+                1: ChannelInfo(
+                    1, "sport-uuid", "Sports One HD", 100, 10,
+                    tvg_id="assigned-a", epg_data_id=51, epg_identity=identity,
+                ),
+                2: ChannelInfo(
+                    2, "4k-uuid", "Completely Different Service UHD", 3000, 20,
+                    tvg_id="assigned-b", epg_data_id=52, epg_identity=identity,
+                ),
+            },
+            links={1: (11,), 2: (22,)},
+        ), state, datetime.now(timezone.utc))
+        merges = [action for action in result.actions if isinstance(action, MergeChannels)]
+        self.assertEqual(len(merges), 1)
+        self.assertEqual((merges[0].survivor_id, merges[0].redundant_id), (1, 2))
+        self.assertEqual(merges[0].group_id, 10)
+        self.assertEqual(set(merges[0].stream_ids), {11, 22})
 
     def test_name_group_keeps_all_fourteen_streams_when_only_six_have_identity(self):
         items = build_channel_entries(tuple(
@@ -397,7 +442,7 @@ class GroupingModeTests(unittest.TestCase):
             StreamInfo(3, "Name A", "a", epg_identity=("id", "a")),
             StreamInfo(4, "Name B", "b", epg_identity=("id", "b")),
         ), make_config(grouping_mode="epg_identity_name"))
-        self.assertEqual(len(items), 3)
+        self.assertEqual(len(items), 2)
         self.assertEqual({stream.id for entry in items for stream in entry.streams}, {1, 2, 3, 4})
 
     def test_conflict_warning_count_does_not_scale_with_independent_pool_identities(self):

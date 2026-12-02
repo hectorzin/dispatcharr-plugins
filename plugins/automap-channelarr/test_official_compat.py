@@ -546,8 +546,12 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
         from automap_channelarr.names import build_channel_entries
         entries = build_channel_entries(streams, config)
-        self.assertEqual(len(entries), 1)
-        self.assertTrue(entries[0].epg_conflict)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            {frozenset(stream.id for stream in entry.streams) for entry in entries},
+            {frozenset({stream_first.pk}), frozenset({stream_second.pk})},
+        )
+        self.assertTrue(all(not entry.epg_conflict for entry in entries))
 
         first_channel = Channel.objects.create(
             channel_number=311, name="Regional Service", tvg_id="regional.first",
@@ -578,7 +582,6 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                 dry = Plugin().run("dry_run", {}, context)
             output = "\n".join(captured.output)
             self.assertEqual(dry["status"], "success", dry)
-            self.assertIn("multiple stream EPG identities are not proven equivalent", output)
             self.assertNotIn("would update", output)
             self.assertNotIn("would merge", output)
 
