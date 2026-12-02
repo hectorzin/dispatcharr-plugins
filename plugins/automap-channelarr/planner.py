@@ -435,14 +435,21 @@ def _plan_deletions(pools, config, snapshot, state, now, warnings, protected_ids
                 state = state.mark_present(pool_id, key)
                 continue
             channel = channel_by_uuid.get(state.uuid_for(pool_id, key))
-            if channel is None or channel.id in claimed:
-                # Gone, or still mapped under another key (e.g. after a
-                # normalization change): never delete, just forget.
+            if channel is not None and channel.id in protected_ids:
+                # Keep the old ownership key while a blocked identity is
+                # still present; it may be retried after the blocker clears.
+                continue
+            if channel is None:
+                # The remembered channel no longer exists.
                 state = state.forget(pool_id, key)
                 continue
-            if channel.id in protected_ids:
-                # A blocked identity duplicate must not be removed later by
-                # the ordinary orphan grace cleanup.
+            if channel.id in claimed:
+                if config.grouping_mode == "epg_identity_name":
+                    # Preserve previous ownership keys as aliases while the
+                    # managed channel remains linked to a current entry.
+                    continue
+                # Other grouping modes retain their existing key cleanup.
+                state = state.forget(pool_id, key)
                 continue
             if pool.is_event:
                 # Event streams never come back; no grace period.
@@ -787,6 +794,8 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         "channel identity is not resolved as equivalent to this identity",
                     ))
                     protected.add(channel.id)
+            pending_fusions = []
+            blocked_redundant_ids = set()
             for redundant in compatible[1:]:
                 reasons = list(snapshot.fusion_blockers.get(redundant.id, ()))
                 if redundant.id == survivor.id:
@@ -805,8 +814,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         "BLOCKED", entry, redundant, survivor, snapshot, "; ".join(reasons)
                     ))
                     protected.add(redundant.id)
+                    blocked_redundant_ids.add(redundant.id)
                     continue
-                fusions.append(MergeChannels(
+                pending_fusions.append(MergeChannels(
                     pool_id=pool.pool_id,
                     entry_key=key,
                     epg_identity=entry.epg_identity,
@@ -828,7 +838,19 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     survivor_expected_group_id=survivor.group_id,
                     redundant_expected_group_id=redundant.group_id,
                 ))
-                protected.add(redundant.id)
+            if blocked_redundant_ids:
+                # A blocked member prevents changing links on any channel in
+                # this identity group; keep all old ownership records intact.
+                pool.blocked_keys.add(key)
+                for channel in compatible:
+                    write_blocked.add(channel.id)
+                    if channel.uuid in all_owned_uuids:
+                        protected.add(channel.id)
+            else:
+                fusions.extend(pending_fusions)
+                protected.update(action.redundant_id for action in pending_fusions)
+                if pending_fusions:
+                    protected.add(survivor.id)
     return fusions, protected, write_blocked
 
 
@@ -995,9 +1017,9 @@ def _plan_actions(
             channel = pool.channels.get(key)
             if channel is None:
                 continue
-            state = state.remember(pool_id, key, channel.uuid)
             if channel.id in write_blocked_ids:
                 continue
+            state = state.remember(pool_id, key, channel.uuid)
             fields = {}
             target_id = snapshot.group_ids.get(pool.target_name)
             if target_id is not None and channel.group_id != target_id:

@@ -676,6 +676,107 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                 channel=survivor,
             ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
 
+    def test_epg_mode_change_keeps_ownership_when_fusion_is_blocked_then_transfers_it(self):
+        account = M3UAccount.objects.create(name="Ownership transition account")
+        group = ChannelGroup.objects.create(name="Ownership transition source")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        self.source.status = EPGSource.STATUS_SUCCESS
+        self.source.updated_at = django_timezone.now()
+        self.source.save(update_fields=("status", "updated_at"))
+        streams = [
+            Stream.objects.create(
+                name="Champions HD", tvg_id="chapio", m3u_account=account,
+                channel_group=group, url="http://example.invalid/ownership/champions",
+            ),
+            Stream.objects.create(
+                name="Liga Campeones HD", tvg_id="mligadecampeones.es",
+                m3u_account=account, channel_group=group,
+                url="http://example.invalid/ownership/liga",
+            ),
+        ]
+        initial_settings = {
+            "rules": f"{group.name} = 15", "group_by_normalized_name": True,
+        }
+        with tempfile.TemporaryDirectory(prefix="automap-ownership-transition-") as data_dir:
+            state_path = Path(data_dir) / "state.json"
+            logger = logging.getLogger("automap-ownership-transition")
+            context = {"logger": logger, "settings": initial_settings, "data_dir": data_dir}
+            first = Plugin().run("run_now", {}, context)
+            self.assertEqual(first["status"], "success", first)
+            channels = list(Channel.objects.filter(channel_group=group).order_by("channel_number"))
+            self.assertEqual(len(channels), 2)
+            first_state = load_state(str(state_path))
+            pool_id = "/" + group.name
+            old_uuids = {
+                key: first_state.uuid_for(pool_id, key)
+                for key in first_state.remembered_keys(pool_id)
+            }
+            self.assertEqual(set(old_uuids.values()), {str(channel.uuid) for channel in channels})
+
+            epgs = [
+                EPGData.objects.create(
+                    epg_source=self.source, tvg_id=tvg_id, name=name,
+                )
+                for tvg_id, name in (
+                    ("chapio", "Liga de Campeones"),
+                    ("mligadecampeones.es", "M+ Liga de Campeones"),
+                )
+            ]
+            start = django_timezone.now() - timedelta(hours=12)
+            ProgramData.objects.bulk_create([
+                ProgramData(
+                    epg=epg, start_time=start + timedelta(hours=2 * index),
+                    end_time=start + timedelta(hours=2 * (index + 1)),
+                    title=f"Ownership transition programme {index}",
+                )
+                for epg in epgs for index in range(14)
+            ])
+            redundant = next(channel for channel in channels if channel.name == "Liga Campeones")
+            recording = Recording.objects.create(
+                channel=redundant, start_time=django_timezone.now(),
+                end_time=django_timezone.now() + timedelta(hours=1),
+            )
+            equivalent_settings = {
+                "rules": f"{group.name} = 15", "grouping_mode": "epg_identity_name",
+            }
+            context["settings"] = equivalent_settings
+            before_channels = self._fusion_database_state()
+            with self.assertLogs(logger, level="INFO") as captured:
+                blocked = Plugin().run("run_now", {}, context)
+            self.assertEqual(blocked["status"], "success", blocked)
+            self.assertIn("fusion BLOCKED", "\n".join(captured.output))
+            self.assertEqual(self._fusion_database_state(), before_channels)
+            blocked_state = load_state(str(state_path))
+            self.assertEqual({
+                key: blocked_state.uuid_for(pool_id, key) for key in old_uuids
+            }, old_uuids)
+
+            with self.assertLogs(logger, level="INFO"):
+                repeated = Plugin().run("run_now", {}, context)
+            self.assertEqual(repeated["status"], "success", repeated)
+            self.assertEqual({
+                key: load_state(str(state_path)).uuid_for(pool_id, key) for key in old_uuids
+            }, old_uuids)
+            self.assertEqual(self._fusion_database_state(), before_channels)
+
+            recording.delete()
+            merged = Plugin().run("run_now", {}, context)
+            self.assertEqual(merged["status"], "success", merged)
+            survivor = next(channel for channel in channels if channel.name == "Champions")
+            survivor = Channel.objects.get(pk=survivor.pk)
+            final_state = load_state(str(state_path))
+            self.assertEqual({
+                key: final_state.uuid_for(pool_id, key) for key in old_uuids
+            }, {key: str(survivor.uuid) for key in old_uuids})
+            self.assertFalse(Channel.objects.filter(pk=redundant.pk).exists())
+            self.assertEqual(
+                set(ChannelStream.objects.filter(channel=survivor).values_list("stream_id", flat=True)),
+                {stream.pk for stream in streams},
+            )
+
     def test_production_dazn_laliga_5_and_6_merge_despite_names_ids_and_history(self):
         account = M3UAccount.objects.create(name="DAZN LALIGA production account")
         group = ChannelGroup.objects.create(name="DAZN LALIGA production source")
@@ -1704,7 +1805,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.assertEqual(self._run_plugin(fixture)["status"], "success")
         self.assertEqual(self._fusion_database_state(), after_first)
 
-    def test_fusion_dry_run_reports_allowed_and_blocked_without_writes(self):
+    def test_fusion_dry_run_does_not_partially_merge_when_a_duplicate_is_blocked(self):
         fixture = self._managed_moto_pair()
         third_stream = Stream.objects.create(
             name="DAZN MOTO FULL", tvg_id="movistarplus.dazmot",
@@ -1733,7 +1834,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.assertEqual(result["status"], "success")
         output = "\n".join(captured.output)
         self.assertIn("fusion BLOCKED", output)
-        self.assertIn("would merge channel", output)
+        self.assertNotIn("would merge channel", output)
         self.assertIn("Recording dependency", output)
         self.assertIn(str(fixture["redundant"].id), output)
         self.assertEqual(self._fusion_database_state(), before)

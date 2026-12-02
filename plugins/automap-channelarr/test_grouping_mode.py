@@ -298,6 +298,63 @@ class GroupingModeTests(unittest.TestCase):
             for action in result.actions
         ))
 
+    def test_blocked_epg_fusion_preserves_prior_name_key_ownership_across_runs(self):
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        config, errors, _warnings = load_config({"rules": "SPORT = 15"}, set())
+        self.assertFalse(errors)
+        pool_id = config.rules[0].pool_id
+        initial_streams = (
+            StreamInfo(11, "Champions HD", "chapio"),
+            StreamInfo(12, "Champions 5", "mligadecampeones.es"),
+        )
+
+        first = plan(config, Snapshot(
+            streams={(None, "SPORT"): initial_streams},
+            group_ids={"SPORT": 10},
+        ), MappingState(), now)
+        created = {action.key: action for action in first.actions if isinstance(action, CreateChannel)}
+        self.assertEqual(set(created), {"champions", "champions5"})
+        uuids = {"champions": "champions-uuid", "champions5": "champions-5-uuid"}
+        state = first.state
+        channels = {}
+        links = {}
+        for channel_id, (key, action) in enumerate(created.items(), start=15):
+            channels[channel_id] = ChannelInfo(
+                channel_id, uuids[key], action.name, action.number, 10,
+            )
+            links[channel_id] = action.stream_ids
+            state = state.remember(pool_id, action.key, uuids[key])
+        persisted_after_creation = MappingState.from_dict(state.to_dict())
+
+        config, errors, _warnings = load_config({
+            "rules": "SPORT = 15", "grouping_mode": "epg_identity_name",
+        }, set())
+        self.assertFalse(errors)
+        equivalent = ("schedule_equivalent", ("chapio", "mligadecampeones.es"))
+        discovered_streams = (
+            StreamInfo(11, "Champions HD", "chapio", epg_identity=equivalent),
+            StreamInfo(12, "Champions 5", "mligadecampeones.es", epg_identity=equivalent),
+        )
+        blocked_snapshot = Snapshot(
+            streams={(None, "SPORT"): discovered_streams},
+            group_ids={"SPORT": 10},
+            channels=channels,
+            links=links,
+            fusion_blockers={16: ("recording dependency",)},
+        )
+        blocked = plan(config, blocked_snapshot, persisted_after_creation, now)
+        self.assertFalse(any(isinstance(action, MergeChannels) for action in blocked.actions))
+        self.assertEqual(blocked.state.uuid_for(pool_id, "champions"), "champions-uuid")
+        self.assertEqual(blocked.state.uuid_for(pool_id, "champions5"), "champions-5-uuid")
+        self.assertFalse(any(isinstance(action, UpdateChannel) for action in blocked.actions))
+        self.assertFalse(any(isinstance(action, DeleteChannel) for action in blocked.actions))
+
+        persisted_after_block = MappingState.from_dict(blocked.state.to_dict())
+        after_block = plan(config, blocked_snapshot, persisted_after_block, now)
+        self.assertEqual(after_block.state.uuid_for(pool_id, "champions"), "champions-uuid")
+        self.assertEqual(after_block.state.uuid_for(pool_id, "champions5"), "champions-5-uuid")
+        self.assertFalse(any(isinstance(action, (MergeChannels, UpdateChannel, DeleteChannel)) for action in after_block.actions))
+
     def test_cross_rule_contradictory_epg_identities_remain_separate(self):
         config, errors, _warnings = load_config({
             "rules": "CINE = 2000\n4K = 3000",
