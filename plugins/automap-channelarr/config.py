@@ -65,6 +65,7 @@ class Config:
     # construction remains source-compatible.
     group_by_normalized_name: bool = False
     grouping_mode: str = ""
+    allow_cross_group_merging: bool = False
 
 
 def load_config(settings, account_names):
@@ -119,6 +120,7 @@ def load_config(settings, account_names):
         event_rules=event_rules,
         group_by_normalized_name=bool(settings.get("group_by_normalized_name", False)),
         grouping_mode=(settings.get("grouping_mode") or ""),
+        allow_cross_group_merging=bool(settings.get("allow_cross_group_merging", False)),
         token_re=build_token_re(build_strip_tokens(extra_tokens)),
         event_token_re=build_token_re(
             build_strip_tokens(event_tokens if (event_tokens or "").strip() else extra_tokens)

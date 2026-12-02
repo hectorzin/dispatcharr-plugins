@@ -4,6 +4,7 @@ and Entry types shared with events.py. No Django imports."""
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -175,11 +176,11 @@ def _build_epg_identity_entries(named, config):
     for stream, cleaned in named:
         identity = getattr(stream, "epg_identity", None)
         if identity:
-            identities_by_name.setdefault(normalize_name_only_key(cleaned), set()).add(identity)
+            identities_by_name.setdefault(_epg_identity_name_key(stream, cleaned, config), set()).add(identity)
 
     order, members, variants, name_keys, identities, conflicts = [], {}, {}, {}, {}, {}
     for stream, cleaned in named:
-        name_key = normalize_name_only_key(cleaned)
+        name_key = _epg_identity_name_key(stream, cleaned, config)
         identity = getattr(stream, "epg_identity", None)
         if not identity and len(identities_by_name.get(name_key, ())) == 1:
             identity = next(iter(identities_by_name[name_key]))
@@ -206,6 +207,35 @@ def _build_epg_identity_entries(named, config):
         )
         for key in order
     )
+
+
+def _epg_identity_name_key(stream, cleaned_name, config):
+    """Normalize epg_identity_name labels consistently before identity checks."""
+    raw_without_suffix = _FULL_HD_SUFFIX_RE.sub("", stream.name)
+    raw_cleaned = _strip_country_markers(raw_without_suffix)
+    raw_cleaned = config.token_re.sub(" ", raw_cleaned)
+    # HD is consumed from FULL HD by the general token rule. Keep FULL as a
+    # legitimate terminal word, while the paired FULL HD suffix was already
+    # removed from raw_without_suffix above.
+    if re.search(r"(?i)[\s._:/-]+FULL\s+HD\s*$", stream.name):
+        raw_cleaned = re.sub(r"(?i)[\s._:/-]+FULL\s*$", "", raw_cleaned)
+    raw_cleaned = _PAREN_TAG_RE.sub(" ", raw_cleaned)
+    raw_cleaned = _finish_cleaning(raw_without_suffix, raw_cleaned)
+    folded = "".join(
+        character for character in unicodedata.normalize("NFKD", raw_cleaned)
+        if not unicodedata.combining(character)
+    )
+    normalized = normalize_key(folded)
+    if re.search(r"(?i)[\s._:/-]+FULL\s*$", raw_without_suffix):
+        return normalized
+    return normalize_name_only_key(folded)
+
+
+def _strip_country_markers(name):
+    prefix = _COUNTRY_PREFIX_RE.match(name)
+    if prefix and prefix.group(1).upper() in _COUNTRY_CODES:
+        return name[prefix.end():]
+    return name
 
 
 def order_streams(streams, cap_rank):

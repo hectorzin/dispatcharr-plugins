@@ -106,6 +106,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         settings = {
             "rules": "Cross SPORT = 5000\nCross 4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
             "orphan_grace_days": 0,
         }
         config, errors, _warnings = load_config(settings, {account.name})

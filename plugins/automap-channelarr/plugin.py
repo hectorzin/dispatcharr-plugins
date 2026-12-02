@@ -955,6 +955,17 @@ class Plugin:
             ],
         },
         {
+            "id": "allow_cross_group_merging",
+            "label": "Allow cross-group merging",
+            "type": "boolean",
+            "default": False,
+            "help_text": (
+                "In EPG identity + name mode, merge matching channels across all "
+                "source groups in the mapping rules. Names are used only when "
+                "there is no contradictory or ambiguous EPG identity."
+            ),
+        },
+        {
             "id": "extra_tokens",
             "label": "Strip tokens",
             "type": "string",

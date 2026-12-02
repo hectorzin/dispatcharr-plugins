@@ -72,6 +72,23 @@ class GroupingModeTests(unittest.TestCase):
             "AXN", "M+ DEPORTES", "EUROSPORT 2", "AMC BREAK",
         ])
 
+    def test_epg_identity_name_key_strips_terminal_full_and_full_hd(self):
+        entries = build_channel_entries((
+            StreamInfo(1, "M+ Acción 2"),
+            StreamInfo(2, "M+ ACCION 2 FULL HD"),
+            StreamInfo(3, "M+ Drama 2"),
+            StreamInfo(4, "M+ DRAMA 2 FULL HD"),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(entries), 2)
+        self.assertEqual([len(entry.streams) for entry in entries], [2, 2])
+
+    def test_epg_identity_name_key_keeps_legitimate_full_suffix(self):
+        entries = build_channel_entries((
+            StreamInfo(1, "Channel Full"),
+            StreamInfo(2, "Channel"),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(entries), 2)
+
     def test_epg_identity_preserves_legitimate_full_in_channel_name(self):
         entries = build_channel_entries((
             StreamInfo(1, "FULL Channel HD", epg_identity=("epg", "a")),
@@ -106,6 +123,7 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 5000\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("schedule_equivalent", ("guide-a", "guide-b"))
@@ -127,6 +145,7 @@ class GroupingModeTests(unittest.TestCase):
                               ("4K = 3000\nTDT = 1000", "4K")):
             config, errors, _warnings = load_config({
                 "rules": rules, "grouping_mode": "epg_identity_name",
+                "allow_cross_group_merging": True,
             }, set())
             self.assertFalse(errors)
             result = plan(config, Snapshot(
@@ -144,6 +163,7 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 100\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("schedule_equivalent", ("guide-a", "guide-b"))
@@ -171,10 +191,326 @@ class GroupingModeTests(unittest.TestCase):
         self.assertEqual(merges[0].group_id, 10)
         self.assertEqual(set(merges[0].stream_ids), {11, 22})
 
+    def test_assigned_epg_cross_group_fusion_is_controlled_by_option(self):
+        for enabled, expected_merges in ((False, 0), (True, 1)):
+            config, errors, _warnings = load_config({
+                "rules": "FIRST = 100\nSECOND = 200",
+                "grouping_mode": "epg_identity_name",
+                "allow_cross_group_merging": enabled,
+            }, set())
+            self.assertFalse(errors)
+            identity = ("id", 77)
+            state = MappingState().remember(config.rules[0].pool_id, "first", "uuid-1")
+            state = state.remember(config.rules[1].pool_id, "second", "uuid-2")
+            result = plan(config, Snapshot(
+                streams={
+                    (None, "FIRST"): (StreamInfo(11, "Service One", epg_identity=identity),),
+                    (None, "SECOND"): (StreamInfo(22, "Other Service", epg_identity=identity),),
+                },
+                group_ids={"FIRST": 10, "SECOND": 20},
+                channels={
+                    1: ChannelInfo(1, "uuid-1", "Service One", 100, 10, epg_data_id=77, epg_identity=identity),
+                    2: ChannelInfo(2, "uuid-2", "Other Service", 200, 20, epg_data_id=77, epg_identity=identity),
+                },
+                links={1: (11,), 2: (22,)},
+            ), state, datetime.now(timezone.utc))
+            merges = [action for action in result.actions if isinstance(action, MergeChannels)]
+            self.assertEqual(len(merges), expected_merges)
+
+    def test_epg_equivalence_then_safe_name_merges_third_unidentified_entry(self):
+        config, errors, _warnings = load_config({
+            "rules": "FIRST = 100\nSECOND = 200\nTHIRD = 300",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        identity = ("schedule_equivalent", ("guide-a", "guide-b"))
+        result = plan(config, Snapshot(
+            streams={
+                (None, "FIRST"): (StreamInfo(1, "Shared Service", "guide-a", epg_identity=identity),),
+                (None, "SECOND"): (StreamInfo(2, "Shared Service FULL HD", "guide-b", epg_identity=identity),),
+                (None, "THIRD"): (StreamInfo(3, "Shared Service FULL HD"),),
+            },
+            group_ids={"FIRST": 10, "SECOND": 20, "THIRD": 30},
+        ), MappingState(), datetime.now(timezone.utc))
+        created = [action for action in result.actions if isinstance(action, CreateChannel)]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].group_name, "FIRST")
+        self.assertEqual(set(created[0].stream_ids), {1, 2, 3})
+
+    def test_epg_merge_with_multiple_names_and_unidentified_matches_is_stable(self):
+        config, errors, _warnings = load_config({
+            "rules": "EPG_A = 100\nEPG_B = 200\nNAME_A = 300\nNAME_B = 400",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        identity = ("schedule_equivalent", ("guide-a", "guide-b"))
+        snapshot = Snapshot(
+            streams={
+                (None, "EPG_A"): (StreamInfo(1, "Channel Alpha", "guide-a", epg_identity=identity),),
+                (None, "EPG_B"): (StreamInfo(2, "Channel Beta", "guide-b", epg_identity=identity),),
+                (None, "NAME_A"): (StreamInfo(3, "Channel Alpha"),),
+                (None, "NAME_B"): (StreamInfo(4, "Channel Beta"),),
+            },
+            group_ids={"EPG_A": 10, "EPG_B": 20, "NAME_A": 30, "NAME_B": 40},
+        )
+        first = plan(config, snapshot, MappingState(), datetime.now(timezone.utc))
+        created = [action for action in first.actions if isinstance(action, CreateChannel)]
+        deleted = [action for action in first.actions if isinstance(action, DeleteChannel)]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].group_name, "EPG_A")
+        self.assertEqual(set(created[0].stream_ids), {1, 2, 3, 4})
+        self.assertEqual(deleted, [])
+
+        survivor = ChannelInfo(1, "survivor", created[0].name, created[0].number,
+                               10, epg_identity=identity)
+        linked_snapshot = Snapshot(
+            streams=snapshot.streams,
+            group_ids=snapshot.group_ids,
+            channels={1: survivor},
+            links={1: (1, 2, 3, 4)},
+        )
+        state = MappingState().remember(config.rules[0].pool_id, created[0].key, "survivor")
+        second = plan(config, linked_snapshot, state, datetime.now(timezone.utc))
+        self.assertEqual(
+            [action for action in second.actions if isinstance(action, CreateChannel)], [],
+        )
+        self.assertEqual(
+            [action for action in second.actions if isinstance(action, DeleteChannel)], [],
+        )
+        updates = [action for action in second.actions if isinstance(action, UpdateChannel)]
+        self.assertLessEqual(len(updates), 1)
+        if updates:
+            self.assertEqual(set(updates[0].stream_ids), {1, 2, 3, 4})
+
+    def test_epg_merge_with_multiple_names_and_unidentified_matches_is_stable(self):
+        config, errors, _warnings = load_config({
+            "rules": "EPG_A = 100\nEPG_B = 200\nNAME_A = 300\nNAME_B = 400",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        identity = ("schedule_equivalent", ("guide-a", "guide-b"))
+        snapshot = Snapshot(
+            streams={
+                (None, "EPG_A"): (StreamInfo(1, "Channel Alpha", "guide-a", epg_identity=identity),),
+                (None, "EPG_B"): (StreamInfo(2, "Channel Beta", "guide-b", epg_identity=identity),),
+                (None, "NAME_A"): (StreamInfo(3, "Channel Alpha"),),
+                (None, "NAME_B"): (StreamInfo(4, "Channel Beta"),),
+            },
+            group_ids={"EPG_A": 10, "EPG_B": 20, "NAME_A": 30, "NAME_B": 40},
+        )
+        first = plan(config, snapshot, MappingState(), datetime.now(timezone.utc))
+        created = [action for action in first.actions if isinstance(action, CreateChannel)]
+        deleted = [action for action in first.actions if isinstance(action, DeleteChannel)]
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].group_name, "EPG_A")
+        self.assertEqual(set(created[0].stream_ids), {1, 2, 3, 4})
+        self.assertEqual(deleted, [])
+
+        survivor = ChannelInfo(1, "survivor", created[0].name, created[0].number,
+                               10, epg_identity=identity)
+        linked_snapshot = Snapshot(
+            streams=snapshot.streams,
+            group_ids=snapshot.group_ids,
+            channels={1: survivor},
+            links={1: (1, 2, 3, 4)},
+        )
+        state = MappingState().remember(config.rules[0].pool_id, created[0].key, "survivor")
+        second = plan(config, linked_snapshot, state, datetime.now(timezone.utc))
+        self.assertEqual(
+            [action for action in second.actions if isinstance(action, CreateChannel)], [],
+        )
+        self.assertEqual(
+            [action for action in second.actions if isinstance(action, DeleteChannel)], [],
+        )
+        updates = [action for action in second.actions if isinstance(action, UpdateChannel)]
+        self.assertLessEqual(len(updates), 1)
+        if updates:
+            self.assertEqual(set(updates[0].stream_ids), {1, 2, 3, 4})
+
+    def test_schedule_equivalence_cross_group_fusion_is_controlled_by_option(self):
+        for enabled, expected_creates in ((False, 2), (True, 1)):
+            config, errors, _warnings = load_config({
+                "rules": "FIRST = 100\nSECOND = 200",
+                "grouping_mode": "epg_identity_name",
+                "allow_cross_group_merging": enabled,
+            }, set())
+            self.assertFalse(errors)
+            identity = ("schedule_equivalent", ("guide-a", "guide-b"))
+            result = plan(config, Snapshot(
+                streams={
+                    (None, "FIRST"): (StreamInfo(11, "Service One", "guide-a", epg_identity=identity),),
+                    (None, "SECOND"): (StreamInfo(22, "Other Service", "guide-b", epg_identity=identity),),
+                },
+                group_ids={"FIRST": 10, "SECOND": 20},
+            ), MappingState(), datetime.now(timezone.utc))
+            creates = [action for action in result.actions if isinstance(action, CreateChannel)]
+            self.assertEqual(len(creates), expected_creates)
+
+    def test_normalized_name_cross_group_fusion_is_controlled_by_option(self):
+        for enabled, expected_creates in ((False, 2), (True, 1)):
+            config, errors, _warnings = load_config({
+                "rules": "FIRST = 100\nSECOND = 200",
+                "grouping_mode": "epg_identity_name",
+                "allow_cross_group_merging": enabled,
+            }, set())
+            self.assertFalse(errors)
+            result = plan(config, Snapshot(
+                streams={
+                    (None, "FIRST"): (StreamInfo(11, "M+ Acci\u00f3n 2"),),
+                    (None, "SECOND"): (StreamInfo(22, "M+ ACCION 2 FULL HD"),),
+                },
+                group_ids={"FIRST": 10, "SECOND": 20},
+            ), MappingState(), datetime.now(timezone.utc))
+            creates = [action for action in result.actions if isinstance(action, CreateChannel)]
+            self.assertEqual(len(creates), expected_creates)
+
+    def test_cross_group_name_merge_handles_real_full_hd_variants(self):
+        for base, full in (
+            ("M+ Acción 2", "M+ ACCION 2 FULL HD"),
+            ("M+ Drama 2", "M+ DRAMA 2 FULL HD"),
+        ):
+            config, errors, _warnings = load_config({
+                "rules": "FIRST = 100\nSECOND = 200",
+                "grouping_mode": "epg_identity_name",
+                "allow_cross_group_merging": True,
+            }, set())
+            self.assertFalse(errors)
+            result = plan(config, Snapshot(
+                streams={
+                    (None, "FIRST"): (StreamInfo(1, base),),
+                    (None, "SECOND"): (StreamInfo(2, full),),
+                },
+                group_ids={"FIRST": 10, "SECOND": 20},
+            ), MappingState(), datetime.now(timezone.utc))
+            created = [action for action in result.actions if isinstance(action, CreateChannel)]
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].group_name, "FIRST")
+            self.assertEqual(set(created[0].stream_ids), {1, 2})
+
+    def test_cross_group_name_merge_allows_one_epg_and_preserves_owned_streams(self):
+        config, errors, _warnings = load_config({
+            "rules": "FIRST = 100\nSECOND = 200",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        identity = ("id", 7)
+        state = MappingState().remember(config.rules[0].pool_id, "owned", "owned-uuid")
+        result = plan(config, Snapshot(
+            streams={
+                (None, "FIRST"): (StreamInfo(11, "Realmadrid TV", epg_identity=identity),),
+                (None, "SECOND"): (StreamInfo(22, "Realmadrid TV FULL HD"),),
+            },
+            group_ids={"FIRST": 10, "SECOND": 20},
+            channels={1: ChannelInfo(1, "owned-uuid", "Realmadrid TV", 100, 10,
+                                     epg_data_id=7, epg_identity=identity)},
+            links={1: (11,)},
+        ), state, datetime.now(timezone.utc))
+        updates = [action for action in result.actions if isinstance(action, UpdateChannel)]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0].channel_id, 1)
+        self.assertEqual(set(updates[0].stream_ids), {11, 22})
+        self.assertEqual(updates[0].stream_changes, 2)
+        self.assertNotIn("epg_data", updates[0].fields)
+
+    def test_cross_group_merging_is_opt_in_for_epg_identity_mode(self):
+        settings = {"rules": "FIRST = 100\nSECOND = 200", "grouping_mode": "epg_identity_name"}
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        self.assertFalse(config.allow_cross_group_merging)
+        legacy_config, errors, _warnings = load_config({
+            key: value for key, value in settings.items()
+            if key != "allow_cross_group_merging"
+        }, set())
+        self.assertFalse(errors)
+        self.assertFalse(legacy_config.allow_cross_group_merging)
+        for enabled in (False, True):
+            enabled_config, errors, _warnings = load_config({
+                **settings, "allow_cross_group_merging": enabled,
+            }, set())
+            self.assertFalse(errors)
+            result = plan(enabled_config, Snapshot(
+                streams={
+                    (None, "FIRST"): (StreamInfo(1, "Same Name"),),
+                    (None, "SECOND"): (StreamInfo(2, "Same Name FULL HD"),),
+                },
+                group_ids={"FIRST": 10, "SECOND": 20},
+            ), MappingState(), datetime.now(timezone.utc))
+            created = [action for action in result.actions if isinstance(action, CreateChannel)]
+            self.assertEqual(len(created), 1 if enabled else 2)
+
+    def test_cross_group_name_merge_rejects_conflicting_identities(self):
+        config, errors, _warnings = load_config({
+            "rules": "FIRST = 100\nSECOND = 200",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        result = plan(config, Snapshot(
+            streams={
+                (None, "FIRST"): (StreamInfo(1, "Same Name", epg_identity=("id", 1)),),
+                (None, "SECOND"): (StreamInfo(2, "Same Name FULL HD", epg_identity=("id", 2)),),
+            },
+            group_ids={"FIRST": 10, "SECOND": 20},
+        ), MappingState(), datetime.now(timezone.utc))
+        self.assertEqual(sum(isinstance(action, CreateChannel) for action in result.actions), 2)
+
+    def test_name_does_not_bridge_distinct_epg_identity_groups_transitively(self):
+        config, errors, _warnings = load_config({
+            "rules": "FIRST = 100\nSECOND = 200\nTHIRD = 300",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        result = plan(config, Snapshot(
+            streams={
+                (None, "FIRST"): (StreamInfo(1, "Shared", epg_identity=("id", 1)),),
+                (None, "SECOND"): (StreamInfo(2, "Shared FULL HD", epg_identity=("id", 2)),),
+                (None, "THIRD"): (StreamInfo(3, "Shared"),),
+            },
+            group_ids={"FIRST": 10, "SECOND": 20, "THIRD": 30},
+        ), MappingState(), datetime.now(timezone.utc))
+        self.assertEqual(sum(isinstance(action, CreateChannel) for action in result.actions), 3)
+
+    def test_turning_cross_group_merging_off_does_not_split_existing_channel(self):
+        settings = {"rules": "FIRST = 100\nSECOND = 200", "grouping_mode": "epg_identity_name"}
+        config, errors, _warnings = load_config({**settings, "allow_cross_group_merging": True}, set())
+        self.assertFalse(errors)
+        identity = ("id", 1)
+        state = MappingState().remember(config.rules[0].pool_id, "alias-one", "channel-uuid")
+        state = state.remember(config.rules[1].pool_id, "alias-two", "channel-uuid")
+        snapshot = Snapshot(
+            streams={
+                (None, "FIRST"): (StreamInfo(11, "Same Name", epg_identity=identity),),
+                (None, "SECOND"): (StreamInfo(22, "Same Name FULL HD", epg_identity=identity),),
+            },
+            group_ids={"FIRST": 10, "SECOND": 20},
+            channels={1: ChannelInfo(1, "channel-uuid", "Same Name", 100, 10, epg_identity=identity)},
+            links={1: (11, 22)},
+        )
+        disabled, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        result = plan(disabled, snapshot, state, datetime.now(timezone.utc))
+        self.assertFalse(any(isinstance(action, (CreateChannel, DeleteChannel, MergeChannels)) for action in result.actions))
+        self.assertFalse(any(isinstance(action, UpdateChannel) for action in result.actions))
+        self.assertEqual(result.state.uuid_for(config.rules[0].pool_id, "alias-one"), "channel-uuid")
+        self.assertEqual(result.state.uuid_for(config.rules[1].pool_id, "alias-two"), "channel-uuid")
+
+        # A second run against the same snapshot remains stable: both rules
+        # must resolve to one existing survivor without competing updates.
+        second = plan(disabled, snapshot, result.state, datetime.now(timezone.utc))
+        channel_updates = [action for action in second.actions if isinstance(action, UpdateChannel)]
+        self.assertEqual(channel_updates, [])
+        self.assertFalse(any(isinstance(action, (CreateChannel, DeleteChannel, MergeChannels)) for action in second.actions))
+
     def test_existing_secondary_only_channel_moves_to_winning_group_and_number_block(self):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 5000\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("tvg_id", "native-guide")
@@ -204,6 +540,7 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 1\nTDT = 1000\nCINE = 2000\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("tvg_id", "shared-service")
@@ -255,6 +592,8 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 5000\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("tvg_id", "shared-guide")
@@ -312,6 +651,8 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 5000\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("tvg_id", "dependency-protected")
@@ -402,6 +743,8 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "CINE = 2000\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         result = plan(config, Snapshot(
@@ -419,6 +762,8 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "TDT = 1000\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("tvg_id", "antena3")
@@ -479,6 +824,8 @@ class GroupingModeTests(unittest.TestCase):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 100\n4K = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+            "allow_cross_group_merging": True,
         }, set())
         self.assertFalse(errors)
         identity = ("schedule_equivalent", ("guide-a", "guide-b"))
@@ -649,6 +996,7 @@ class GroupingModeTests(unittest.TestCase):
 
     def test_legacy_config_without_option_defaults_to_original_mode(self):
         self.assertFalse(make_config().group_by_normalized_name)
+        self.assertFalse(make_config().allow_cross_group_merging)
 
     def test_legacy_positional_config_construction_remains_compatible(self):
         config = make_config()

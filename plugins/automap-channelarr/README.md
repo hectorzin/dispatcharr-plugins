@@ -278,6 +278,7 @@ A group that exists but currently matches no streams is skipped with a warning.
 | Rules | empty | The mapping rules described above |
 | Strip tokens | empty | Additional `;`-separated tokens removed before grouping |
 | Group streams exclusively by normalized name | false | Ignore TVG-IDs when grouping. The default mode also merges different names that share a valid ID; blank/null IDs are ignored in both modes |
+| Allow cross-group merging | false | In **EPG identity + name** mode only, allow cross-source-group merging by the same assigned EPG, proven schedule equivalence, or a safe normalized-name match. Conflicting or ambiguous EPG identities block name matches. The first matching rule determines the destination. Disabling this later does not split channels already merged |
 | Preferred max quality | Unlimited | Streams marked above this are left out of channels, unless they are all a channel has. Unmarked streams are never dropped. Applies to events too |
 | Orphan grace period (days) | 7 | Days a mapped channel must stay gone from the provider before deletion; 0 deletes immediately. Events are deleted at once, regardless |
 | Event rules | empty | Rules for event groups, same syntax |
@@ -302,6 +303,8 @@ is an architectural invariant for future changes to the plugin:
    identity, names, original TVG-IDs, stream names or TVG-IDs, numeric suffixes,
    resolutions, and IPTV providers can never invalidate it. The name is only a
    secondary identity mechanism when assigned-EPG evidence is insufficient.
+   Cross-group name-based matches are separately opt-in through the setting
+   described below.
 4. A missing programme or different schedule coverage is not a contradiction.
    Contradiction requires incompatible programmes scheduled over shared time.
    Different assigned EPG entries without proven schedule equivalence do not
@@ -323,15 +326,18 @@ dependency and profile checks, stream-preservation checks, and transactional
 revalidation. Establishing that two channels represent the same service does
 not bypass those operational safeguards.
 
-In `epg_identity_name`, proven EPG identities are compared across all source
-groups included in the channel Rules. When one identity appears in multiple
-rules, the first rule in textual configuration order owns the resulting
-channel; its configured destination and number block win regardless of the
-rules' start numbers or group names. All streams for that identity are
-attached to that channel. An existing channel number is kept when compatible
-with the winning block; otherwise the channel is moved to a free number in the
-block. Identities found only in later rules remain in those rules' destinations.
-Groups outside the configured Rules are outside this cross-group scope.
+In `epg_identity_name`, cross-group merging is opt-in through **Allow
+cross-group merging**. When enabled, proven EPG identities and safe normalized
+name matches are compared across source groups included in the channel Rules.
+A name match can include an unidentified stream alongside one uniquely
+identified EPG, but cannot bridge contradictory or ambiguous identities. When
+a match appears in multiple rules, the first rule in textual configuration
+order owns the resulting channel; its configured destination and number block
+win regardless of the rules' start numbers or group names. All matching
+streams are attached to that channel. An existing channel number is kept when
+compatible with the winning block; otherwise the channel is moved to a free
+number in the block. Groups outside the configured Rules are outside this
+cross-group scope. Disabling the option later does not undo an earlier fusion.
 This behavior applies only to `epg_identity_name`; other grouping modes retain
 their existing per-rule behavior. Rule priority selects the channel's
 destination and does not change stream failover order.

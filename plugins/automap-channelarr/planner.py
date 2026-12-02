@@ -200,7 +200,7 @@ def plan(config, snapshot, state, now_local):
     warnings = []
     pools = _pool_streams(config, snapshot, warnings)
     _build_entries(pools, config, now_local, warnings)
-    if config.grouping_mode == "epg_identity_name":
+    if config.grouping_mode == "epg_identity_name" and config.allow_cross_group_merging:
         _consolidate_epg_entries_across_rules(pools, config)
     _claim_channels(pools, config, snapshot, state, warnings)
     fusions, protected_ids, write_blocked_ids = _plan_fusions(
@@ -298,29 +298,57 @@ def _build_entries(pools, config, now_local, warnings):
 
 
 def _consolidate_epg_entries_across_rules(pools, config):
-    """Route each proven EPG identity to its first contributing rule.
+    """Route proven identities and safe normalized names to their first rule.
 
-    Name-only and conflicting entries remain local to their original pool.
+    Conflicting or ambiguous entries remain local to their original pool.
     Rule list order is retained by _pool_streams and is the sole priority
     signal used here. Stream failover ordering continues to use order_streams.
     """
-    owner = {}
+    identity_groups = defaultdict(list)
+    name_groups = defaultdict(list)
+    identity_by_entry = {}
+    identities_by_name = defaultdict(set)
+    pool_order = {pool.pool_id: index for index, pool in enumerate(pools)}
     for pool in pools:
         if pool.is_event:
             continue
         for key in tuple(pool.active):
             entry = pool.entries[key]
-            if not entry.epg_identity or entry.epg_conflict:
+            if entry.epg_conflict:
                 continue
-            previous = owner.get(entry.epg_identity)
-            if previous is None:
-                owner[entry.epg_identity] = (pool, key, [entry])
-            else:
-                previous[2].append(entry)
+            entry_ref = (pool, key, entry)
+            identity_by_entry[(pool.pool_id, key)] = entry.epg_identity
+            if entry.epg_identity:
+                identity_groups[entry.epg_identity].append(entry_ref)
+            for name in entry.name_keys:
+                name_groups[name].append(entry_ref)
+                if entry.epg_identity:
+                    identities_by_name[name].add(entry.epg_identity)
 
-    for identity, (winner, winner_key, entries) in owner.items():
-        if len(entries) < 2:
+    # First collapse equal proven identities. Name merging is then limited to
+    # entries whose identities are either absent or this one identity.
+    candidates = []
+    for identity, contributors in identity_groups.items():
+        unique = list(dict.fromkeys((pool.pool_id, key) for pool, key, _ in contributors))
+        if len(unique) > 1:
+            candidates.append((contributors, identity))
+    epg_candidates = list(candidates)
+    # Collapse identity-equal entries first, then make the resulting entry
+    # available to a safe name group. This lets a name-only stream join an
+    # already equivalent EPG pair without creating an identity bridge.
+    consumed = set()
+    for contributors, identity in epg_candidates:
+        refs = list(dict.fromkeys((pool.pool_id, key) for pool, key, _ in contributors))
+        if len(refs) < 2:
             continue
+        identities = {identity_by_entry[ref] for ref in refs if identity_by_entry[ref]}
+        if len(identities) > 1:
+            continue
+        if any(ref in consumed for ref in refs):
+            continue
+        identity = next(iter(identities), identity)
+        winner, winner_key, _entry = contributors[0]
+        entries = [entry for _pool, _key, entry in contributors]
         streams = order_streams(
             tuple(stream for entry in entries for stream in entry.streams),
             config.cap_rank,
@@ -336,15 +364,75 @@ def _consolidate_epg_entries_across_rules(pools, config):
             epg_identity=identity,
         )
         winner.entries[winner_key] = merged
-        for pool in pools:
-            for key in tuple(pool.active):
-                entry = pool.entries[key]
-                if entry.epg_identity != identity or entry.epg_conflict:
-                    continue
+        for pool, key, _entry in contributors:
+            consumed.add((pool.pool_id, key))
+            if pool is not winner or key != winner_key:
+                pool.active.remove(key)
+                pool.entries.pop(key, None)
+        if identity:
+            for name in merged.name_keys:
+                name_groups[name] = [item for item in name_groups[name]
+                                     if (item[0].pool_id, item[1]) not in refs]
+                name_groups[name].append((winner, winner_key, merged))
+            identity_by_entry[(winner.pool_id, winner_key)] = identity
+
+    if config.allow_cross_group_merging:
+        for contributors in name_groups.values():
+            contributors = [
+                item for item in contributors
+                if (item[0].pool_id, item[1]) not in consumed or item[2].epg_identity
+            ]
+            refs = list(dict.fromkeys((pool.pool_id, key) for pool, key, _ in contributors))
+            if len(refs) < 2:
+                continue
+            identities = {
+                identity_by_entry.get(ref)
+                for ref in refs if identity_by_entry.get(ref)
+            }
+            global_identities = set().union(*(
+                identities_by_name[name]
+                for _pool, _key, entry in contributors
+                for name in entry.name_keys
+            ))
+            if len(identities) > 1 or len(global_identities) > 1:
+                continue
+            contributors.sort(key=lambda item: (pool_order[item[0].pool_id], item[1]))
+            winner, winner_key, _entry = contributors[0]
+            entries = [entry for _pool, _key, entry in contributors]
+            identity = next(iter(identities), None)
+            merged = Entry(
+                key=winner_key,
+                name=entries[0].name,
+                name_keys=tuple(dict.fromkeys(name for entry in entries for name in entry.name_keys)),
+                streams=order_streams(
+                    tuple(stream for entry in entries for stream in entry.streams),
+                    config.cap_rank,
+                ),
+                epg_identity=identity,
+            )
+            winner.entries[winner_key] = merged
+            for pool, key, _entry in contributors:
+                consumed.add((pool.pool_id, key))
                 if pool is not winner or key != winner_key:
                     pool.active.remove(key)
                     pool.entries.pop(key, None)
-
+            # The same EPG survivor can occur under several distinct names.
+            # Refresh all aliases now so a later name pass sees the accumulated
+            # streams and does not overwrite this merge with a stale Entry.
+            merged_ref = (winner, winner_key, merged)
+            for name, aliases in name_groups.items():
+                refreshed = []
+                seen = set()
+                for alias_pool, alias_key, alias_entry in aliases:
+                    ref = (alias_pool.pool_id, alias_key)
+                    if ref == (winner.pool_id, winner_key):
+                        alias_pool, alias_key, alias_entry = merged_ref
+                    marker = (alias_pool.pool_id, alias_key)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    refreshed.append((alias_pool, alias_key, alias_entry))
+                name_groups[name] = refreshed
 
 def _claim_channels(pools, config, snapshot, state, warnings):
     """Match entries to existing channels so each channel is claimed once:
@@ -356,8 +444,22 @@ def _claim_channels(pools, config, snapshot, state, warnings):
             channels_by_stream.setdefault(stream_id, []).append(channel_id)
     channel_by_uuid = {c.uuid: c for c in snapshot.channels.values()}
     claimed = set()
+    reused_owned_channels = {}
+    pools_by_owned_uuid = defaultdict(set)
+    for pool_id, owned in state.pools.items():
+        for uuid, _missing in owned.values():
+            if uuid:
+                pools_by_owned_uuid[uuid].add(pool_id)
+    all_owned_uuids = {
+        uuid for pool in state.pools.values()
+        for uuid, _missing in pool.values() if uuid
+    }
     for pool in pools:
         target_id = snapshot.group_ids.get(pool.target_name)
+        pool_owned_uuids = {
+            uuid for uuid, _missing in state.pools.get(pool.pool_id, {}).values()
+            if uuid
+        }
         by_name = None  # lazy: target group channels by (normalized) name
         for key in pool.active + pool.stale:
             entry = pool.entries[key]
@@ -365,16 +467,64 @@ def _claim_channels(pools, config, snapshot, state, warnings):
             linked = []
             for stream in entry.streams:
                 for channel_id in channels_by_stream.get(stream.id, ()):
-                    if channel_id not in claimed:
-                        linked.append(snapshot.channels[channel_id])
-            if linked:
-                if config.grouping_mode == "epg_identity_name" and entry.epg_identity:
-                    pool.claimed_channel_ids.update(c.id for c in linked)
-                target_matches = [c for c in linked if c.group_id == target_id]
-                channel = min(
-                    target_matches or linked,
-                    key=lambda c: (c.number is None, c.number or 0, c.id),
+                    linked_channel = snapshot.channels[channel_id]
+                    if (
+                        channel_id not in claimed
+                        or (
+                            config.grouping_mode == "epg_identity_name"
+                            and linked_channel.uuid in all_owned_uuids
+                        )
+                    ):
+                        linked.append(linked_channel)
+            if linked and config.grouping_mode == "epg_identity_name" and not config.allow_cross_group_merging:
+                cross_group_survivors = [
+                    c for c in linked
+                    if len(pools_by_owned_uuid.get(c.uuid, ())) > 1
+                ]
+                if cross_group_survivors:
+                    # A survivor already owned by multiple mapping rules
+                    # represents a prior cross-group merge. Leave its links,
+                    # group and number untouched while cross-group merging is
+                    # disabled; otherwise each rule would rewrite its streams.
+                    pool.active.remove(key)
+                    pool.claimed_channel_ids.update(c.id for c in cross_group_survivors)
+                    continue
+                # A previous cross-group fusion may leave links from this
+                # rule on a survivor in another target group. Claim that same
+                # channel as an existing mapping so disabling the option does
+                # not recreate a duplicate or detach its streams.
+                pool.claimed_channel_ids.update(
+                    c.id for c in linked if c.uuid in all_owned_uuids
                 )
+            if linked and config.grouping_mode == "epg_identity_name" and not config.allow_cross_group_merging:
+                # If this rule already owns the linked survivor, it represents
+                # a prior cross-group consolidation. Preserve the alias below
+                # without planning a second update for the same channel.
+                owned_linked = [c for c in linked if c.uuid in all_owned_uuids]
+                if owned_linked and any(
+                    c.id in reused_owned_channels
+                    and reused_owned_channels[c.id] != pool.pool_id
+                    for c in owned_linked
+                ):
+                    pool.active.remove(key)
+                    pool.claimed_channel_ids.update(c.id for c in owned_linked)
+                    continue
+            if linked:
+                reusable = [
+                    c for c in linked
+                    if c.id in reused_owned_channels
+                    and reused_owned_channels[c.id] != pool.pool_id
+                    and c.uuid in all_owned_uuids
+                    and not config.allow_cross_group_merging
+                ]
+                target_matches = [c for c in linked if c.group_id == target_id]
+                if reusable:
+                    channel = min(reusable, key=lambda c: (c.number is None, c.number or 0, c.id))
+                else:
+                    channel = min(
+                        target_matches or linked,
+                        key=lambda c: (c.number is None, c.number or 0, c.id),
+                    )
                 spread = len({c.id for c in linked})
                 if spread > 1:
                     warnings.append(
@@ -398,6 +548,10 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                             else normalize_key(clean_display_name(c.name, config.token_re))
                         )
                         by_name.setdefault(name, []).append(c)
+                        if not pool.is_event and config.grouping_mode == "epg_identity_name":
+                            legacy_key = _legacy_epg_full_name_key(c.name, config)
+                            if legacy_key and legacy_key != name:
+                                by_name.setdefault(legacy_key, []).append(c)
                 channel = next(
                     (
                         c
@@ -410,7 +564,17 @@ def _claim_channels(pools, config, snapshot, state, warnings):
             pool.channels[key] = channel
             if channel is not None:
                 claimed.add(channel.id)
+                if channel.uuid in pool_owned_uuids:
+                    reused_owned_channels.setdefault(channel.id, pool.pool_id)
     return claimed
+
+
+def _legacy_epg_full_name_key(name, config):
+    """Lookup alias for channels whose old display name retained FULL from FULL HD."""
+    if not name or not name.casefold().endswith(" full"):
+        return None
+    base = name[:-5].rstrip()
+    return normalize_name_only_key(clean_display_name(base, config.token_re))
 
 
 def _plan_deletions(pools, config, snapshot, state, now, warnings, protected_ids=frozenset()):
@@ -556,6 +720,10 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         for group_id in (snapshot.group_ids.get(pool.target_name),)
         if group_id is not None
     }
+    cross_group_epg_enabled = (
+        config.grouping_mode == "epg_identity_name"
+        and config.allow_cross_group_merging
+    )
     owners_by_pool = {}
     for pool in pools:
         target_id = snapshot.group_ids.get(pool.target_name)
@@ -710,6 +878,10 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 channels_by_id[channel_id]
                 for channel_id in candidate_ids
                 if channels_by_id[channel_id].group_id in eligible_group_ids
+                and (
+                    cross_group_epg_enabled
+                    or channels_by_id[channel_id].group_id == target_id
+                )
                 and channel_id not in write_blocked
             ]
             compatible = [

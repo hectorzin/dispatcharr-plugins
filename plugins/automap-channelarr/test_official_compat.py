@@ -1009,6 +1009,7 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         settings = {
             "rules": f"{self.group.name} = 5000\n{fourk_group.name} = 3000",
             "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
         }
         config, errors, _warnings = load_config(settings, {self.account.name})
         self.assertFalse(errors)
