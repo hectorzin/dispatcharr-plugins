@@ -7,7 +7,6 @@ import types
 import unittest
 import logging
 import tempfile
-from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -595,6 +594,10 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             channel_number=16, name="Liga Campeones 4K", tvg_id="mellav",
             epg_data=equivalent, channel_group=group, user_level=0,
         )
+        unresolved = Channel.objects.create(
+            channel_number=10015, name="Champions Max UHD", tvg_id="legacy-mellav",
+            epg_data=None, channel_group=group, user_level=0,
+        )
         streams = [
             Stream.objects.create(
                 name="Champions principal", tvg_id="chapio",
@@ -602,13 +605,19 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                 url="http://example.invalid/champions/main",
             ),
             Stream.objects.create(
-                name="Liga Campeones UHD", tvg_id="mellav",
+                name="Liga Campeones UHD", tvg_id="mligadecampeones.es",
                 m3u_account=account, channel_group=group,
                 url="http://example.invalid/champions/uhd",
+            ),
+            Stream.objects.create(
+                name="Champions Max 4K", tvg_id="chapio",
+                m3u_account=account, channel_group=group,
+                url="http://example.invalid/champions/max",
             ),
         ]
         ChannelStream.objects.create(channel=survivor, stream=streams[0], order=0)
         ChannelStream.objects.create(channel=redundant, stream=streams[1], order=0)
+        ChannelStream.objects.create(channel=unresolved, stream=streams[2], order=0)
 
         settings = {
             "rules": f"{group.name} = 15",
@@ -622,6 +631,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         )
         self.assertEqual(snapshot.channels[survivor.pk].epg_identity, expected_identity)
         self.assertEqual(snapshot.channels[redundant.pk].epg_identity, expected_identity)
+        self.assertIsNone(snapshot.channels[unresolved.pk].epg_identity)
         self.assertEqual(
             {
                 stream.id: stream.epg_identity
@@ -635,53 +645,33 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             MappingState()
             .remember(config.rules[0].pool_id, "primary", str(survivor.uuid))
             .remember(config.rules[0].pool_id, "redundant", str(redundant.uuid))
+            .remember(config.rules[0].pool_id, "unresolved", str(unresolved.uuid))
         )
         with tempfile.TemporaryDirectory(prefix="automap-schedule-identity-") as data_dir:
-            save_state(str(Path(data_dir) / "state.json"), state)
+            state_path = Path(data_dir) / "state.json"
+            save_state(str(state_path), state)
+            state_before = state_path.read_bytes()
             logger = logging.getLogger("automap-schedule-identity")
-            from automap_channelarr.names import Entry
-            from automap_channelarr.planner import _build_entries
-
-            def build_reported_identity_entry(pools, config, now_local, warnings):
-                _build_entries(pools, config, now_local, warnings)
-                for pool in pools:
-                    for key in pool.active:
-                        entry = pool.entries[key]
-                        if entry.epg_identity != expected_identity:
-                            continue
-                        streams_with_reported_identity = tuple(
-                            replace(stream, epg_identity=("tvg_id", "mellav"))
-                            if stream.id == streams[1].pk else stream
-                            for stream in entry.streams
-                        )
-                        pool.entries[key] = Entry(
-                            key=entry.key,
-                            name=entry.name,
-                            name_keys=entry.name_keys,
-                            streams=streams_with_reported_identity,
-                            start_dt=entry.start_dt,
-                            epg_identity=entry.epg_identity,
-                            epg_conflict=entry.epg_conflict,
-                        )
-
-            with patch(
-                "automap_channelarr.planner._build_entries",
-                side_effect=build_reported_identity_entry,
-            ):
-                with self.assertLogs(logger, level="INFO") as captured:
-                    dry = Plugin().run("dry_run", {}, {
-                        "logger": logger, "settings": settings, "data_dir": data_dir,
-                    })
-                output = "\n".join(captured.output)
-                self.assertEqual(dry["status"], "success", dry)
-                self.assertIn("would merge channel #16", output)
-                self.assertNotIn("fusion BLOCKED", output)
-
-                applied = Plugin().run("run_now", {}, {
+            before = self._fusion_database_state()
+            with self.assertLogs(logger, level="INFO") as captured:
+                dry = Plugin().run("dry_run", {}, {
                     "logger": logger, "settings": settings, "data_dir": data_dir,
                 })
+            output = "\n".join(captured.output)
+            self.assertEqual(dry["status"], "success", dry)
+            self.assertIn("would merge channel #16", output)
+            self.assertIn("would merge channel #10015", output)
+            self.assertNotIn("fusion BLOCKED", output)
+            self.assertEqual(self._fusion_database_state(), before)
+            self.assertEqual(state_path.read_bytes(), state_before)
+
+            applied = Plugin().run("run_now", {}, {
+                "logger": logger, "settings": settings, "data_dir": data_dir,
+            })
             self.assertEqual(applied["status"], "success", applied)
-            self.assertFalse(Channel.objects.filter(pk=redundant.pk).exists())
+            self.assertEqual(set(Channel.objects.filter(
+                channel_group=group,
+            ).values_list("pk", flat=True)), {survivor.pk})
             self.assertEqual(set(ChannelStream.objects.filter(
                 channel=survivor,
             ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})

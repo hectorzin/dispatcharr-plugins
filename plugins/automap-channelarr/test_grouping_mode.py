@@ -29,8 +29,6 @@ from automap_channelarr.planner import (  # noqa: E402
     UpdateChannel,
     plan,
 )
-from automap_channelarr.names import Entry  # noqa: E402
-from automap_channelarr.planner import _Pool, _plan_fusions  # noqa: E402
 from automap_channelarr.state import MappingState  # noqa: E402
 
 
@@ -421,26 +419,18 @@ class GroupingModeTests(unittest.TestCase):
     def test_schedule_equivalence_identity_is_not_blocked_by_linked_channel_tvg_id(self):
         config = make_config(grouping_mode="epg_identity_name")
         identity = ("schedule_equivalent", ("chapio", "mligadecampeones.es"))
-        pool = _Pool(config.rules[0], "Source")
-        pool.entries["equivalent"] = Entry(
-            key="equivalent", name="Champions", name_keys=("champions",),
-            streams=(
-                StreamInfo(11, "Champions HD", "chapio", epg_identity=identity),
-                StreamInfo(
-                    22, "Liga Campeones 4K", "mellav",
-                    epg_identity=("tvg_id", "mellav"),
-                ),
-            ),
-            epg_identity=identity,
-        )
-        pool.active = ["equivalent"]
-        pool.streams = ()
         state = (
             MappingState()
             .remember(config.rules[0].pool_id, "primary", "primary-uuid")
             .remember(config.rules[0].pool_id, "secondary", "secondary-uuid")
+            .remember(config.rules[0].pool_id, "unresolved", "unresolved-uuid")
         )
-        snapshot = Snapshot(
+        result = plan(config, Snapshot(
+            streams={(None, "Source"): (
+                StreamInfo(11, "Champions HD", "chapio", epg_identity=identity),
+                StreamInfo(22, "Liga Campeones UHD", "mligadecampeones.es", epg_identity=identity),
+                StreamInfo(33, "Champions Max UHD", "chapio", epg_identity=identity),
+            )},
             group_ids={"Source": 10},
             channels={
                 15: ChannelInfo(
@@ -451,15 +441,19 @@ class GroupingModeTests(unittest.TestCase):
                     16, "secondary-uuid", "Liga Campeones 4K", 16, 10,
                     tvg_id="mellav", epg_data_id=52, epg_identity=identity,
                 ),
+                10015: ChannelInfo(
+                    10015, "unresolved-uuid", "Champions Max UHD", 10015, 10,
+                    tvg_id="legacy-mellav",
+                ),
             },
-            links={15: (11,), 16: (22,)},
+            links={15: (11,), 16: (22,), 10015: (33,)},
+        ), state, datetime.now(timezone.utc))
+        merges = [action for action in result.actions if isinstance(action, MergeChannels)]
+        self.assertEqual(
+            {(action.survivor_id, action.redundant_id) for action in merges},
+            {(15, 16), (15, 10015)},
         )
-        fusions, _protected, _write_blocked = _plan_fusions(
-            [pool], config, snapshot, state, [],
-        )
-        merges = fusions
-        self.assertEqual(len(merges), 1)
-        self.assertEqual((merges[0].survivor_id, merges[0].redundant_id), (15, 16))
+        self.assertEqual({stream_id for action in merges for stream_id in action.stream_ids}, {11, 22, 33})
 
     def test_name_group_keeps_all_fourteen_streams_when_only_six_have_identity(self):
         items = build_channel_entries(tuple(

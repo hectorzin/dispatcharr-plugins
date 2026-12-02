@@ -513,6 +513,17 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             channel_ids.update(channels_by_stream.get(stream_id, ()))
         return channel_ids
 
+    def channel_matches_identity(channel, identity, stream_ids, stream_identities):
+        channel_stream_ids = set(snapshot.links.get(channel.id, ()))
+        linked = (
+            bool(channel_stream_ids & set(stream_ids))
+            and channel_stream_ids.issubset(stream_ids)
+            and all(stream_identities.get(stream_id) == identity for stream_id in channel_stream_ids)
+        )
+        return _channel_identity_relation(
+            channel, identity, stream_association_proven=linked,
+        ) == "equivalent"
+
     conflict_reports = {}
 
     def report_conflict(channel, group_name, identities, reason):
@@ -552,6 +563,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         for key in pool.active:
             entry = pool.entries[key]
             expected = {stream.id for stream in entry.streams}
+            stream_identities = {
+                stream.id: stream.epg_identity for stream in entry.streams
+            }
             mismatches = []
             for stream in entry.streams:
                 if not stream.epg_identity:
@@ -560,15 +574,18 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     channel = channels_by_id[channel_id]
                     if channel.group_id not in eligible_group_ids:
                         continue
-                    relation = _channel_identity_relation(channel, stream.epg_identity)
-                    if (
-                        config.grouping_mode == "epg_identity_name"
-                        and entry.epg_identity
-                        and not entry.epg_conflict
-                        and channel.epg_identity == entry.epg_identity
-                        and not channel.epg_conflict
-                    ):
-                        relation = "equivalent"
+                    relation = _channel_identity_relation(
+                        channel,
+                        stream.epg_identity,
+                        stream_association_proven=(
+                            config.grouping_mode == "epg_identity_name"
+                            and entry.epg_identity == stream.epg_identity
+                            and not entry.epg_conflict
+                            and channel_matches_identity(
+                                channel, entry.epg_identity, expected, stream_identities,
+                            )
+                        ),
+                    )
                     if relation != "equivalent":
                         mismatches.append((channel_id, stream.epg_identity))
             if entry.epg_conflict or mismatches:
@@ -654,6 +671,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         for key in pool.active:
             entry = pool.entries[key]
             expected_stream_ids = tuple(stream.id for stream in entry.streams)
+            stream_identities = {
+                stream.id: stream.epg_identity for stream in entry.streams
+            }
             if key in pool.blocked_keys:
                 continue
             assigned_channel = pool.channels.get(key)
@@ -689,7 +709,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 channel for channel in candidates
                 if channel.uuid in all_owned_uuids
                 and channel.id not in write_blocked
-                and channel.epg_identity == entry.epg_identity
+                and channel_matches_identity(
+                    channel, entry.epg_identity, expected_stream_ids, stream_identities,
+                )
                 and not channel.epg_conflict
                 and (
                     (
@@ -714,7 +736,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         reason = "channel has streams outside this cross-group identity plan"
                         pool.blocked_keys.add(key)
                         write_blocked.add(channel.id)
-                    elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
+                    elif not channel_matches_identity(
+                        channel, entry.epg_identity, expected_stream_ids, stream_identities,
+                    ):
                         reason = "channel identity is not resolved as equivalent to this identity"
                     else:
                         continue
@@ -755,7 +779,9 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         "BLOCKED", entry, channel, survivor, snapshot,
                         "channel is not tracked as AutoMap-owned in this mapping pool",
                     ))
-                elif channel.epg_conflict or channel.epg_identity != entry.epg_identity:
+                elif not channel_matches_identity(
+                    channel, entry.epg_identity, expected_stream_ids, stream_identities,
+                ):
                     warnings.append(_fusion_message(
                         "BLOCKED", entry, channel, survivor, snapshot,
                         "channel identity is not resolved as equivalent to this identity",
@@ -819,12 +845,13 @@ def _fusion_message(status, entry, channel, survivor, snapshot, reason):
     )
 
 
-def _channel_identity_relation(channel, identity):
-    """Relate a channel to a stream using the snapshot's resolved identities.
+def _channel_identity_relation(channel, identity, stream_association_proven=False):
+    """Relate a channel to proven EPG identity, using assigned EPG first.
 
-    A raw TVG-ID that differs from the requested identity is not a
-    contradiction. If neither resolved channel identity matches, equivalence
-    is unknown and write planning remains conservative.
+    An assigned EPG that conflicts with the identity remains a hard barrier.
+    Without an assigned EPG, a direct link to streams already resolved as
+    this identity is sufficient; a missing or provider-specific channel
+    TVG-ID does not undo that stream evidence.
     """
     if channel.epg_conflict:
         return "unknown"
@@ -834,7 +861,9 @@ def _channel_identity_relation(channel, identity):
         value for value in (channel.epg_identity, channel.epg_tvg_identity)
         if value is not None
     )
-    if resolved and all(value == identity for value in resolved):
+    if resolved:
+        return "equivalent" if all(value == identity for value in resolved) else "unknown"
+    if stream_association_proven:
         return "equivalent"
     return "unknown"
 

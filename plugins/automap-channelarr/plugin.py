@@ -627,14 +627,19 @@ def _validate_merge(action, ownership_state):
         links_by_channel.setdefault(channel_id, set()).add(stream_id)
     for channel in (survivor, redundant):
         identity, conflict, tvg_identity, assigned_identity = channel_identity(channel)
-        if conflict or identity != action.epg_identity:
+        linked_streams = links_by_channel.get(channel.pk, set()) & set(action.stream_ids)
+        if conflict or (
+            assigned_identity is not None
+            and assigned_identity != action.epg_identity
+        ):
             raise RuntimeError(
-                "fusion aborted: EPG identity is missing, ambiguous, inconsistent or not proven equivalent"
+                "fusion aborted: assigned EPG identity is ambiguous, inconsistent or contradictory"
             )
         if (
-            assigned_identity != action.epg_identity
+            identity != action.epg_identity
+            and assigned_identity != action.epg_identity
             and tvg_identity != action.epg_identity
-            and not (links_by_channel.get(channel.pk, set()) & set(action.stream_ids))
+            and not linked_streams
         ):
             raise RuntimeError(
                 "fusion aborted: EPG association alone does not prove stream identity equivalence"
