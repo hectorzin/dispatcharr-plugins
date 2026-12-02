@@ -7,6 +7,7 @@ import types
 import unittest
 import logging
 import tempfile
+from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -493,6 +494,13 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         expected_identity = ("schedule_equivalent", ("mlaliga.es", "mliga"))
         self.assertEqual(snapshot.channels[survivor.pk].epg_identity, expected_identity)
         self.assertEqual(snapshot.channels[redundant.pk].epg_identity, expected_identity)
+        resolved_streams = {
+            stream.id: stream.epg_identity
+            for pool_streams in snapshot.streams.values()
+            for stream in pool_streams
+        }
+        self.assertEqual(resolved_streams[created_streams[0].pk], expected_identity)
+        self.assertEqual(resolved_streams[created_streams[1].pk], expected_identity)
         preview_streams = {
             stream.id: stream
             for pool_streams in snapshot.streams.values()
@@ -549,6 +557,134 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
             self.assertEqual(second["status"], "success", second)
             self.assertEqual(self._fusion_database_state(), after_first)
             self.assertEqual(state_path.read_bytes(), state_after_first)
+
+    def test_schedule_equivalent_identity_overrides_linked_channel_tvg_identity_for_fusion(self):
+        account = M3UAccount.objects.create(name="Schedule identity precedence account")
+        group = ChannelGroup.objects.create(name="Schedule identity precedence source")
+        ChannelGroupM3UAccount.objects.create(
+            channel_group=group, m3u_account=account, enabled=True,
+            auto_channel_sync=False,
+        )
+        self.source.status = EPGSource.STATUS_SUCCESS
+        self.source.updated_at = django_timezone.now()
+        self.source.save(update_fields=("status", "updated_at"))
+        primary = EPGData.objects.create(
+            epg_source=self.source, tvg_id="chapio", name="Liga Champions",
+        )
+        equivalent = EPGData.objects.create(
+            epg_source=self.source, tvg_id="mligadecampeones.es",
+            name="M+ Liga de Campeones",
+        )
+        start = django_timezone.now() - timedelta(hours=12)
+        ProgramData.objects.bulk_create([
+            ProgramData(
+                epg=epg,
+                start_time=start + timedelta(hours=2 * index),
+                end_time=start + timedelta(hours=2 * (index + 1)),
+                title=f"Champions fixture programme {index}",
+            )
+            for epg in (primary, equivalent)
+            for index in range(14)
+        ])
+
+        survivor = Channel.objects.create(
+            channel_number=15, name="Champions HD", tvg_id="chapio",
+            epg_data=primary, channel_group=group, user_level=0,
+        )
+        redundant = Channel.objects.create(
+            channel_number=16, name="Liga Campeones 4K", tvg_id="mellav",
+            epg_data=equivalent, channel_group=group, user_level=0,
+        )
+        streams = [
+            Stream.objects.create(
+                name="Champions principal", tvg_id="chapio",
+                m3u_account=account, channel_group=group,
+                url="http://example.invalid/champions/main",
+            ),
+            Stream.objects.create(
+                name="Liga Campeones UHD", tvg_id="mellav",
+                m3u_account=account, channel_group=group,
+                url="http://example.invalid/champions/uhd",
+            ),
+        ]
+        ChannelStream.objects.create(channel=survivor, stream=streams[0], order=0)
+        ChannelStream.objects.create(channel=redundant, stream=streams[1], order=0)
+
+        settings = {
+            "rules": f"{group.name} = 15",
+            "grouping_mode": "epg_identity_name",
+        }
+        config, errors, _warnings = load_config(settings, {account.name})
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+        expected_identity = (
+            "schedule_equivalent", ("chapio", "mligadecampeones.es"),
+        )
+        self.assertEqual(snapshot.channels[survivor.pk].epg_identity, expected_identity)
+        self.assertEqual(snapshot.channels[redundant.pk].epg_identity, expected_identity)
+        self.assertEqual(
+            {
+                stream.id: stream.epg_identity
+                for pool_streams in snapshot.streams.values()
+                for stream in pool_streams
+            },
+            {stream.pk: expected_identity for stream in streams},
+        )
+
+        state = (
+            MappingState()
+            .remember(config.rules[0].pool_id, "primary", str(survivor.uuid))
+            .remember(config.rules[0].pool_id, "redundant", str(redundant.uuid))
+        )
+        with tempfile.TemporaryDirectory(prefix="automap-schedule-identity-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            logger = logging.getLogger("automap-schedule-identity")
+            from automap_channelarr.names import Entry
+            from automap_channelarr.planner import _build_entries
+
+            def build_reported_identity_entry(pools, config, now_local, warnings):
+                _build_entries(pools, config, now_local, warnings)
+                for pool in pools:
+                    for key in pool.active:
+                        entry = pool.entries[key]
+                        if entry.epg_identity != expected_identity:
+                            continue
+                        streams_with_reported_identity = tuple(
+                            replace(stream, epg_identity=("tvg_id", "mellav"))
+                            if stream.id == streams[1].pk else stream
+                            for stream in entry.streams
+                        )
+                        pool.entries[key] = Entry(
+                            key=entry.key,
+                            name=entry.name,
+                            name_keys=entry.name_keys,
+                            streams=streams_with_reported_identity,
+                            start_dt=entry.start_dt,
+                            epg_identity=entry.epg_identity,
+                            epg_conflict=entry.epg_conflict,
+                        )
+
+            with patch(
+                "automap_channelarr.planner._build_entries",
+                side_effect=build_reported_identity_entry,
+            ):
+                with self.assertLogs(logger, level="INFO") as captured:
+                    dry = Plugin().run("dry_run", {}, {
+                        "logger": logger, "settings": settings, "data_dir": data_dir,
+                    })
+                output = "\n".join(captured.output)
+                self.assertEqual(dry["status"], "success", dry)
+                self.assertIn("would merge channel #16", output)
+                self.assertNotIn("fusion BLOCKED", output)
+
+                applied = Plugin().run("run_now", {}, {
+                    "logger": logger, "settings": settings, "data_dir": data_dir,
+                })
+            self.assertEqual(applied["status"], "success", applied)
+            self.assertFalse(Channel.objects.filter(pk=redundant.pk).exists())
+            self.assertEqual(set(ChannelStream.objects.filter(
+                channel=survivor,
+            ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
 
     def test_production_dazn_laliga_5_and_6_merge_despite_names_ids_and_history(self):
         account = M3UAccount.objects.create(name="DAZN LALIGA production account")

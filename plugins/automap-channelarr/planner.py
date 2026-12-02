@@ -561,6 +561,14 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     if channel.group_id not in eligible_group_ids:
                         continue
                     relation = _channel_identity_relation(channel, stream.epg_identity)
+                    if (
+                        config.grouping_mode == "epg_identity_name"
+                        and entry.epg_identity
+                        and not entry.epg_conflict
+                        and channel.epg_identity == entry.epg_identity
+                        and not channel.epg_conflict
+                    ):
+                        relation = "equivalent"
                     if relation != "equivalent":
                         mismatches.append((channel_id, stream.epg_identity))
             if entry.epg_conflict or mismatches:
