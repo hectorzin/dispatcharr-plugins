@@ -65,7 +65,6 @@ class Config:
     # construction remains source-compatible.
     group_by_normalized_name: bool = False
     grouping_mode: str = ""
-    authorized_equivalence_sources: tuple = ()
 
 
 def load_config(settings, account_names):
@@ -106,13 +105,6 @@ def load_config(settings, account_names):
     if errors:
         return None, errors, warnings
 
-    authorized_equivalence_sources, auth_errors = _parse_authorized_sources(
-        settings.get("authorized_equivalence_sources", "")
-    )
-    errors.extend(auth_errors)
-    if errors:
-        return None, errors, warnings
-
     template = (settings.get("event_name_template") or "").strip() or DEFAULT_TEMPLATE
     unknown_tokens = template_unknown_tokens(template)
     if unknown_tokens:
@@ -127,7 +119,6 @@ def load_config(settings, account_names):
         event_rules=event_rules,
         group_by_normalized_name=bool(settings.get("group_by_normalized_name", False)),
         grouping_mode=(settings.get("grouping_mode") or ""),
-        authorized_equivalence_sources=authorized_equivalence_sources,
         token_re=build_token_re(build_strip_tokens(extra_tokens)),
         event_token_re=build_token_re(
             build_strip_tokens(event_tokens if (event_tokens or "").strip() else extra_tokens)
@@ -142,24 +133,6 @@ def load_config(settings, account_names):
         template=template,
     )
     return config, errors, warnings
-
-
-def _parse_authorized_sources(value):
-    """Parse persisted source grants as source-id:origin-sha256 lines."""
-    grants = set()
-    errors = []
-    for line_no, line in enumerate((value or "").splitlines(), 1):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = re.fullmatch(r"([1-9][0-9]*):([0-9a-f]{64})", line)
-        if not match:
-            errors.append(
-                f"authorized equivalence sources line {line_no}: expected source-id:origin-sha256"
-            )
-            continue
-        grants.add((int(match.group(1)), match.group(2)))
-    return tuple(sorted(grants)), errors
 
 
 def build_strip_tokens(extra_tokens_setting):
