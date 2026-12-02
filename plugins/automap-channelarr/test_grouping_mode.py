@@ -59,6 +59,49 @@ def grouped(streams, name_only_marker=...):
 
 
 class GroupingModeTests(unittest.TestCase):
+    def test_epg_identity_removes_full_hd_as_one_terminal_resolution_suffix(self):
+        names = (
+            "AXN FULL HD", "M+ DEPORTES FULL HD", "EUROSPORT 2 FULL HD",
+            "AMC BREAK FULL HD",
+        )
+        entries = build_channel_entries(tuple(
+            StreamInfo(index, name, epg_identity=("epg", index))
+            for index, name in enumerate(names, 1)
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual([entry.name for entry in entries], [
+            "AXN", "M+ DEPORTES", "EUROSPORT 2", "AMC BREAK",
+        ])
+
+    def test_epg_identity_preserves_legitimate_full_in_channel_name(self):
+        entries = build_channel_entries((
+            StreamInfo(1, "FULL Channel HD", epg_identity=("epg", "a")),
+            StreamInfo(2, "AXN FULL", epg_identity=("epg", "b")),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual([entry.name for entry in entries], ["FULL Channel", "AXN FULL"])
+
+    def test_epg_identity_claims_legacy_full_channel_without_replacing_epg_or_streams(self):
+        config = make_config(grouping_mode="epg_identity_name")
+        identity = ("tvg_id", "axn")
+        state = MappingState().remember(config.rules[0].pool_id, "old-key", "legacy-uuid")
+        result = plan(config, Snapshot(
+            streams={(None, "Source"): (
+                StreamInfo(11, "AXN FULL HD", "axn", epg_identity=identity),
+            )},
+            group_ids={"Source": 10},
+            channels={7: ChannelInfo(
+                7, "legacy-uuid", "AXN FULL", 100, 10,
+                tvg_id="assigned-axn", epg_data_id=91, epg_identity=identity,
+            )},
+            links={7: (11,)},
+        ), state, datetime.now(timezone.utc))
+        self.assertFalse([action for action in result.actions if isinstance(action, CreateChannel)])
+        updates = [action for action in result.actions if isinstance(action, UpdateChannel)]
+        self.assertEqual(len(updates), 1)
+        self.assertNotIn("epg_data", updates[0].fields)
+        self.assertEqual(updates[0].stream_ids, (11,))
+        self.assertEqual(updates[0].stream_changes, 0)
+        self.assertEqual(result.state.uuid_for(config.rules[0].pool_id, "old-key"), "legacy-uuid")
+
     def test_epg_identity_across_rules_uses_textual_priority_not_start_number(self):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 5000\n4K = 3000",

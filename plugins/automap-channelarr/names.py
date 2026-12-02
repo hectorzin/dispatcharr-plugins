@@ -109,7 +109,12 @@ def build_channel_entries(streams, config):
     """Group a pool's streams into Entries by normalized name, merging names
     that share a tvg-id unless name-only grouping is enabled, in provider
     order of first appearance."""
-    named = [(stream, clean_display_name(stream.name, config.token_re)) for stream in streams]
+    named = [
+        (stream, _clean_epg_identity_display_name(stream.name, config.token_re)
+         if config.grouping_mode == "epg_identity_name"
+         else clean_display_name(stream.name, config.token_re))
+        for stream in streams
+    ]
     if config.grouping_mode == "epg_identity_name":
         return _build_epg_identity_entries(named, config)
     if config.group_by_normalized_name or config.grouping_mode == "name":
@@ -149,6 +154,15 @@ def build_channel_entries(streams, config):
         )
         for key in order
     )
+
+
+_FULL_HD_SUFFIX_RE = re.compile(r"[\s._:/-]+FULL\s+HD\s*$", re.IGNORECASE)
+
+
+def _clean_epg_identity_display_name(name, token_re):
+    """Remove FULL HD as one terminal resolution marker before HD is stripped."""
+    without_full_hd = _FULL_HD_SUFFIX_RE.sub("", name)
+    return clean_display_name(without_full_hd, token_re)
 
 
 def _build_epg_identity_entries(named, config):
