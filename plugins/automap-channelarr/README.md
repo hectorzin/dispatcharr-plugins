@@ -309,6 +309,14 @@ is an architectural invariant for future changes to the plugin:
 5. If no EPG entry is assigned, the mode falls back to its secondary identity
    resolution mechanisms, retaining their ambiguity and conflict protections.
 
+Current XMLTV sources may declare intentional clone IDs with
+`dispatcharr-equivalent-ids-v1` comments. AutoMap accepts a declaration only
+when every listed EPG ID belongs to that same current successful source, every
+listed channel repeats the same complete declaration, and available schedules
+contain no material conflict. Sparse clone schedules can therefore use the
+generator's explicit identity evidence without lowering schedule thresholds
+for ordinary ID pairs.
+
 Schedule-candidate indexing is only a performance optimization. It uses
 normalized programme occurrences as a safe superset filter and collapses
 exactly identical bounded schedules into one representative. It never uses
@@ -335,6 +343,33 @@ Groups outside the configured Rules are outside this cross-group scope.
 This behavior applies only to `epg_identity_name`; other grouping modes retain
 their existing per-rule behavior. Rule priority selects the channel's
 destination and does not change stream failover order.
+
+### Authorized XMLTV clone declarations
+
+`epg_identity_name` can use complete `dispatcharr-equivalent-ids-v1` comments
+from an XMLTV source as evidence for intentional clones, even when the feed has
+too few programmes for the statistical comparator. This is disabled by
+default. To enable it, add one `source-id:origin-sha256` grant per line to
+**Authorized XMLTV equivalence sources**. The digest is SHA-256 over the UTF-8
+bytes of `source_type`, a NUL byte, and the trimmed source URL. The source ID
+and digest together bind the grant to the current source record and origin; a
+replacement record or changed URL needs a new grant. Only active, recent,
+successful XMLTV sources are considered. Complete declarations are still
+checked against the current catalog and schedule evidence; a programme
+contradiction vetoes them. Without a grant, declarations are ignored and the
+normal schedule comparator and its existing thresholds remain in force.
+To calculate a grant without printing the source URL, run this in the
+Dispatcharr Django shell, replacing `SOURCE_ID`:
+
+```python
+import hashlib
+from apps.epg.models import EPGSource
+source = EPGSource.objects.get(pk=SOURCE_ID)
+digest = hashlib.sha256(
+    (source.source_type + "\0" + source.url.strip()).encode("utf-8")
+).hexdigest()
+print(f"{source.pk}:{digest}")
+```
 
 ## Actions
 

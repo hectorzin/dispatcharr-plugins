@@ -7,8 +7,10 @@ fallbacks use only official EPGSource, EPGData, and ProgramData data.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import html
 import io
+import json
 import lzma
 import os
 import re
@@ -46,6 +48,17 @@ MAX_XMLTV_FILE_FUTURE_SKEW = timedelta(minutes=2)
 
 _TITLE_PUNCTUATION = re.compile(r"[^\w\s]+", re.UNICODE)
 _WHITESPACE = re.compile(r"\s+")
+EQUIVALENCE_COMMENT_PREFIX = "dispatcharr-equivalent-ids-v1:"
+MAX_DECLARED_EQUIVALENCE_IDS = 512
+MAX_DECLARED_EQUIVALENCE_PAYLOAD_CHARS = 1_048_576
+_TVG_ID_PLACEHOLDERS = frozenset((
+    "0", "default", "ext", "generic", "n/a", "na", "none", "null", "undefined", "unknown",
+))
+
+
+def _normalize_declared_tvg_id(value):
+    normalized = value.strip().casefold() if isinstance(value, str) else ""
+    return normalized if normalized and normalized not in _TVG_ID_PLACEHOLDERS else None
 
 
 @dataclass(frozen=True)
@@ -176,6 +189,40 @@ def compare_schedules(left, right, now):
     )
 
 
+def compare_declared_schedule_coherence(left, right, now):
+    """Find material conflicts in short schedules for a declared clone pair."""
+    comparison = compare_schedules(left, right, now)
+    if comparison.result != UNKNOWN:
+        return comparison
+    low = now - EVIDENCE_LOOKBACK
+    high = now + EVIDENCE_LOOKAHEAD
+    left_items = _clean_schedule(left, low, high)
+    right_items = _clean_schedule(right, low, high)
+    if not left_items or not right_items:
+        return comparison
+    for item in left_items:
+        if any(
+            other[2] != item[2]
+            and min(item[1], other[1], high) - max(item[0], other[0], low)
+            >= timedelta(minutes=12)
+            for other in right_items
+        ):
+            return ScheduleComparison(
+                DIFFERENT, "declared clone schedules contain conflicting programmes",
+            )
+    for item in right_items:
+        if any(
+            other[2] != item[2]
+            and min(item[1], other[1], high) - max(item[0], other[0], low)
+            >= timedelta(minutes=12)
+            for other in left_items
+        ):
+            return ScheduleComparison(
+                DIFFERENT, "declared clone schedules contain conflicting programmes",
+            )
+    return comparison
+
+
 def _clean_schedule(rows, low, high):
     result = {}
     for row in rows or ():
@@ -245,7 +292,7 @@ def _union_duration(items, start, end):
     return total
 
 
-def compare_tvg_id_pairs(candidate_groups, catalog, now):
+def compare_tvg_id_pairs(candidate_groups, catalog, now, authorized_sources=()):
     """Return complete, non-overlapping cliques proven by schedules.
 
     Exact normalized schedule sequences are collapsed into mathematical
@@ -280,20 +327,38 @@ def compare_tvg_id_pairs(candidate_groups, catalog, now):
         tvg_id for tvg_id in requested
         if len(schedules.get(tvg_id, ())) < MIN_MATCHED_PROGRAMS
     }
+    grants = set(authorized_sources or ())
+    if grants:
+        file_check_ids.update(
+            tvg_id for tvg_id in requested
+            if _source_grant_key(source_rows.get(by_tvg[tvg_id].get("epg_source_id"))) in grants
+        )
     scanned_file_ids = set()
     file_schedules = {}
+    declared_groups = ()
     database_differences = _expanded_different_pairs(analysis)
     if file_check_ids:
-        file_schedules, scanned_file_ids = _load_local_xmltv_schedules(
-            file_check_ids, by_tvg, source_rows, now,
+        local_result = _load_local_xmltv_schedules(
+            file_check_ids, by_tvg, source_rows, now, grants,
         )
+        file_schedules, scanned_file_ids = local_result[:2]
+        if len(local_result) > 2:
+            declared_groups = local_result[2]
         # A local XMLTV file may be the only available schedule evidence.
         # Index its schedules too, including pairs that had no database rows.
         evidence_schedules = dict(schedules)
-        evidence_schedules.update({
-            tvg_id: file_schedules.get(tvg_id, ())
-            for tvg_id in scanned_file_ids
-        })
+        for tvg_id in scanned_file_ids:
+            local_rows = file_schedules.get(tvg_id, ())
+            if local_rows:
+                # Preserve valid database evidence when a bounded or partial
+                # local file has no rows for an ID; merge duplicate records
+                # deterministically rather than replacing that evidence.
+                combined = {}
+                for row in (*schedules.get(tvg_id, ()), *local_rows):
+                    key = (row.get("start_time"), row.get("end_time"),
+                           row.get("title"), row.get("sub_title"))
+                    combined[key] = row
+                evidence_schedules[tvg_id] = list(combined.values())
         analysis = _analyze_schedule_candidates(groups, evidence_schedules, now)
         # A local file may fill absent or inconclusive database evidence, but
         # cannot erase a contradiction already demonstrated by current DB rows.
@@ -320,6 +385,43 @@ def compare_tvg_id_pairs(candidate_groups, catalog, now):
             members = set().union(*(analysis["members"][rep] for rep in clique))
             if len(members) > 1:
                 proven_groups.append(frozenset(members))
+
+    # Explicit declarations are admissible only as complete classes: every
+    # member must exist in the active EPG catalog and be declared by the same
+    # current XMLTV source. A material schedule contradiction always wins.
+    contradictory = {
+        pair for pair, result in analysis["pair_results"].items()
+        if result.result == DIFFERENT
+    }
+    for group in declared_groups:
+        relevant = tuple(tvg_id for tvg_id in group if tvg_id in analysis["representative"])
+        if len(relevant) < 2 or not set(group).issubset(by_tvg):
+            continue
+        for index, left in enumerate(relevant):
+            for right in relevant[index + 1:]:
+                left_rep = analysis["representative"][left]
+                right_rep = analysis["representative"][right]
+                if left_rep == right_rep:
+                    continue
+                pair = tuple(sorted((left_rep, right_rep)))
+                comparison = analysis["pair_results"].get(pair)
+                if comparison is None or comparison.result == UNKNOWN:
+                    comparison = compare_declared_schedule_coherence(
+                        schedules.get(left, ()), schedules.get(right, ()), now,
+                    )
+                if comparison.result == UNKNOWN:
+                    comparison = compare_declared_schedule_coherence(
+                        file_schedules.get(left, ()), file_schedules.get(right, ()), now,
+                    )
+                if comparison.result == DIFFERENT:
+                    contradictory.add(tuple(sorted((left, right))))
+        if any(
+            tuple(sorted((left, right))) in contradictory
+            for index, left in enumerate(relevant)
+            for right in relevant[index + 1:]
+        ):
+            continue
+        proven_groups.append(frozenset(relevant))
 
     # Do not use transitive closure: if independently proven cliques overlap
     # without being identical or nested, leave their shared IDs unmerged.
@@ -539,7 +641,7 @@ def _load_database_schedules(tvg_ids, catalog, now):
     return schedules, sources
 
 
-def _load_local_xmltv_schedules(tvg_ids, catalog, sources, now):
+def _load_local_xmltv_schedules(tvg_ids, catalog, sources, now, authorized_sources=()):
     by_source = {}
     for tvg_id in tvg_ids:
         row = catalog.get(tvg_id)
@@ -558,6 +660,7 @@ def _load_local_xmltv_schedules(tvg_ids, catalog, sources, now):
 
     result = {}
     scanned_ids = set()
+    declared_groups = set()
     for item in by_source.values():
         source = item["source"]
         path = source.extracted_file_path or source.file_path
@@ -565,18 +668,38 @@ def _load_local_xmltv_schedules(tvg_ids, catalog, sources, now):
             before = _xmltv_source_signature(source, path)
             if before is None:
                 continue
-            parsed = read_xmltv_schedules(path, item["tvg_ids"], now)
+            parsed, declarations = read_xmltv_evidence(path, item["tvg_ids"], now)
             fresh_source = type(source).objects.filter(pk=source.pk).first()
             after = _xmltv_source_signature(fresh_source, path)
             if before != after:
                 continue
             result.update(parsed)
             scanned_ids.update(item["tvg_ids"])
+            if _source_grant_key(source) in set(authorized_sources or ()):
+                declared_groups.update(
+                    group for group in declarations
+                if set(group).issubset(catalog)
+                and all(
+                    catalog[tvg_id].get("epg_source_id") == source.pk
+                    for tvg_id in group
+                )
+                )
         except Exception:
             # Local feeds can be stale, truncated, corrupt, or in an unknown
             # format. They are evidence only when parsing finishes safely.
             continue
-    return result, scanned_ids
+    return result, scanned_ids, tuple(sorted(declared_groups))
+
+
+def _source_grant_key(source):
+    """Stable persisted grant: database ID plus a digest of source origin."""
+    if (
+        source is None or source.source_type != "xmltv"
+        or not isinstance(source.url, str) or not source.url.strip()
+    ):
+        return None
+    origin = f"{source.source_type}\0{source.url.strip()}".encode("utf-8")
+    return source.pk, hashlib.sha256(origin).hexdigest()
 
 
 def _source_is_current_success(source, now):
@@ -627,7 +750,8 @@ def _xmltv_source_signature(source, path):
         return None
     return (
         source.pk, source.source_type, source.is_active, source.status,
-        source.updated_at, path, stat.st_size, stat.st_mtime_ns,
+        source.updated_at, _source_grant_key(source), path,
+        stat.st_size, stat.st_mtime_ns,
     )
 
 
@@ -671,7 +795,13 @@ class _PrefixReader:
 
 
 def read_xmltv_schedules(path, tvg_ids, now):
-    """Read relevant schedules from one existing XMLTV file, with hard caps."""
+    """Compatibility wrapper returning only bounded programme schedules."""
+    schedules, _declarations = read_xmltv_evidence(path, tvg_ids, now)
+    return schedules
+
+
+def read_xmltv_evidence(path, tvg_ids, now):
+    """Read relevant schedules and corroborated generator declarations."""
     from lxml import etree
     from apps.epg.tasks import _HTML_ENTITY_DOCTYPE, parse_xmltv_time
 
@@ -683,6 +813,9 @@ def read_xmltv_schedules(path, tvg_ids, now):
     low = now - EVIDENCE_LOOKBACK
     high = now + EVIDENCE_LOOKAHEAD
     schedule = {tvg_id: [] for tvg_id in tvg_ids}
+    declarations_by_channel = {}
+    channel_ids = set()
+    raw_ids_by_normalized = defaultdict(set)
     deadline = time.monotonic() + MAX_XMLTV_SECONDS
     programmes_scanned = 0
     relevant_rows = 0
@@ -700,7 +833,7 @@ def read_xmltv_schedules(path, tvg_ids, now):
         parser = etree.iterparse(
             stream,
             events=("end",),
-            tag="programme",
+            tag=("channel", "programme"),
             recover=False,
             resolve_entities="internal",
             no_network=True,
@@ -709,10 +842,59 @@ def read_xmltv_schedules(path, tvg_ids, now):
         for _event, element in parser:
             if time.monotonic() > deadline:
                 raise TimeoutError("XMLTV schedule scan time limit exceeded")
+            if element.tag == "channel":
+                channel_id = (element.get("id") or "").strip()
+                if channel_id:
+                    normalized_channel_id = _normalize_declared_tvg_id(channel_id)
+                    channel_ids.add(normalized_channel_id)
+                    raw_ids_by_normalized[normalized_channel_id].add(channel_id)
+                    found = []
+                    for child in element:
+                        if not isinstance(child, etree._Comment):
+                            continue
+                        text = child.text or ""
+                        if not text.startswith(EQUIVALENCE_COMMENT_PREFIX):
+                            continue
+                        payload = text[len(EQUIVALENCE_COMMENT_PREFIX):]
+                        if len(payload) > MAX_DECLARED_EQUIVALENCE_PAYLOAD_CHARS:
+                            found = []
+                            break
+                        try:
+                            raw_ids = json.loads(bytes.fromhex(payload).decode("utf-8"))
+                        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                            found = []
+                            break
+                        if (
+                            not isinstance(raw_ids, list)
+                            or len(raw_ids) < 2
+                            or len(raw_ids) > MAX_DECLARED_EQUIVALENCE_IDS
+                            or any(not isinstance(value, str) or not _normalize_declared_tvg_id(value)
+                                   for value in raw_ids)
+                        ):
+                            found = []
+                            break
+                        normalized = tuple(sorted(set(
+                            _normalize_declared_tvg_id(value) for value in raw_ids
+                        )))
+                        if (
+                            len(normalized) != len(raw_ids)
+                            or normalized_channel_id not in normalized
+                        ):
+                            found = []
+                            break
+                        found.append(normalized)
+                    if len(set(found)) == 1:
+                        declarations_by_channel[normalized_channel_id] = found[0]
+                element.clear()
+                parent = element.getparent()
+                if parent is not None:
+                    while element.getprevious() is not None:
+                        del parent[0]
+                continue
             programmes_scanned += 1
             if programmes_scanned > MAX_XMLTV_PROGRAMMES_SCANNED:
                 raise ValueError("XMLTV programme row limit exceeded")
-            channel_id = (element.get("channel") or "").strip()
+            channel_id = _normalize_declared_tvg_id(element.get("channel") or "")
             if channel_id in schedule and len(schedule[channel_id]) < MAX_PROGRAMS_PER_TVG_ID:
                 start_time = parse_xmltv_time(element.get("start"))
                 end_time = parse_xmltv_time(element.get("stop"))
@@ -741,7 +923,18 @@ def read_xmltv_schedules(path, tvg_ids, now):
             if parent is not None:
                 while element.getprevious() is not None:
                     del parent[0]
-    return {key: value for key, value in schedule.items() if value}
+    verified = {
+        group for channel_id, group in declarations_by_channel.items()
+        if len(raw_ids_by_normalized.get(channel_id, ())) == 1
+        if set(group).issubset(channel_ids)
+        and all(len(raw_ids_by_normalized.get(member, ())) == 1 for member in group)
+        and all(declarations_by_channel.get(member) == group for member in group)
+    }
+    for ambiguous_id in (
+        key for key, raw_ids in raw_ids_by_normalized.items() if len(raw_ids) > 1
+    ):
+        schedule.pop(ambiguous_id, None)
+    return {key: value for key, value in schedule.items() if value}, tuple(sorted(verified))
 
 
 def _insert_doctype(prefix, bounded, doctype):

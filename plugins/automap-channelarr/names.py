@@ -20,6 +20,7 @@ class StreamInfo:
     m3u_account_id: int | None = None
     logo_url: str | None = None
     epg_identity: object | None = None
+    epg_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -152,62 +153,97 @@ def build_channel_entries(streams, config):
 
 
 def _build_epg_identity_entries(named, config):
-    """Keep normalized names as the base groups, then join groups only when
-    each name has one unambiguous shared EPG identity. Missing or contradictory
-    identities never split a name group; an ambiguous name cannot bridge two
-    otherwise distinct identity groups."""
-    name_of = []
+    """Group by proven identity first; use names only among unresolved streams.
+
+    An unresolved stream may join an identity group by name only when that
+    name points to exactly one proven identity. Ambiguous names remain in an
+    unresolved name group and cannot bridge identities.
+    """
     identities_by_name = {}
-    first_stream_by_name = {}
+    ambiguous_names = set()
     for stream, cleaned in named:
-        name_key = normalize_name_only_key(cleaned)
-        name_of.append(name_key)
-        first_stream_by_name.setdefault(name_key, len(first_stream_by_name))
         identity = getattr(stream, "epg_identity", None)
-        if identity:
-            identities_by_name.setdefault(name_key, set()).add(identity)
+        if identity is not None and not getattr(stream, "epg_conflict", False):
+            identities_by_name.setdefault(normalize_name_only_key(cleaned), set()).add(identity)
+    ambiguous_names = {
+        name for name, identities in identities_by_name.items() if len(identities) > 1
+    }
 
-    parent = {name: name for name in first_stream_by_name}
+    # Keep the existing secondary behavior among unresolved streams: exact
+    # normalized names may group streams with different or missing raw IDs,
+    # and identical unresolved raw IDs may group across provider labels. Do not
+    # connect a raw ID through a name already known to represent several EPG
+    # identities; ambiguous-name groups stay isolated from both identities.
+    unknown_parent = {}
 
-    def find(name):
-        while parent[name] != name:
-            parent[name] = parent[parent[name]]
-            name = parent[name]
-        return name
+    def find_unknown(index):
+        parent = unknown_parent[index]
+        while parent != index:
+            unknown_parent[index] = unknown_parent[parent]
+            index = unknown_parent[index]
+            parent = unknown_parent[index]
+        return index
 
-    identity_owner = {}
-    for name in first_stream_by_name:
-        identities = identities_by_name.get(name, set())
-        if len(identities) != 1:
+    def union_unknown(left, right):
+        left_root, right_root = find_unknown(left), find_unknown(right)
+        if left_root != right_root:
+            unknown_parent[max(left_root, right_root)] = min(left_root, right_root)
+
+    unknown_by_name = {}
+    unknown_by_tvg = {}
+    for index, (stream, cleaned) in enumerate(named):
+        if (
+            getattr(stream, "epg_conflict", False)
+            or getattr(stream, "epg_identity", None) is not None
+        ):
             continue
-        identity = next(iter(identities))
-        other = identity_owner.setdefault(identity, name)
-        left, right = find(name), find(other)
-        if left != right:
-            keep, drop = sorted((left, right), key=first_stream_by_name.get)
-            parent[drop] = keep
+        name_key = normalize_name_only_key(cleaned)
+        compatible = identities_by_name.get(name_key, set())
+        if len(compatible) == 1:
+            continue
+        unknown_parent[index] = index
+        previous = unknown_by_name.setdefault(name_key, index)
+        union_unknown(index, previous)
+        if not compatible:
+            raw_tvg_id = valid_tvg_id(getattr(stream, "tvg_id", None))
+            if raw_tvg_id:
+                previous = unknown_by_tvg.setdefault(raw_tvg_id, index)
+                union_unknown(index, previous)
 
-    order, members, variants, name_keys, merged_identities = [], {}, {}, {}, {}
-    for (stream, cleaned), name_key in zip(named, name_of):
-        root = find(name_key)
-        if root not in members:
-            order.append(root)
-            members[root], variants[root], name_keys[root], merged_identities[root] = [], [], [], set()
-        members[root].append(stream)
-        variants[root].append(cleaned)
-        if name_key not in name_keys[root]:
-            name_keys[root].append(name_key)
+    buckets = {}
+    order = []
+    for index, (stream, cleaned) in enumerate(named):
+        name_key = normalize_name_only_key(cleaned)
         identity = getattr(stream, "epg_identity", None)
-        if identity:
-            merged_identities[root].add(identity)
+        if getattr(stream, "epg_conflict", False):
+            key = ("conflict", index)
+        elif identity is not None:
+            key = ("epg", identity)
+        else:
+            compatible = identities_by_name.get(name_key, set())
+            if len(compatible) == 1:
+                key = ("epg", next(iter(compatible)))
+            else:
+                key = ("unknown", find_unknown(index))
+        if key not in buckets:
+            order.append(key)
+            buckets[key] = ([], [], [])
+        streams, variants, name_keys = buckets[key]
+        streams.append(stream)
+        variants.append(cleaned)
+        if name_key not in name_keys:
+            name_keys.append(name_key)
+
     return tuple(
         Entry(
-            key=repr(key),
-            name=pick_display_name(variants[key]),
-            name_keys=tuple(name_keys[key]),
-            streams=order_streams(members[key], config.cap_rank),
-            epg_identity=(next(iter(merged_identities[key])) if len(merged_identities[key]) == 1 else None),
-            epg_conflict=len(merged_identities[key]) > 1,
+            key=repr(key), name=pick_display_name(buckets[key][1]),
+            name_keys=tuple(buckets[key][2]),
+            streams=order_streams(buckets[key][0], config.cap_rank),
+            epg_identity=key[1] if key[0] == "epg" else None,
+            epg_conflict=(key[0] == "conflict" or (
+                key[0] == "unknown"
+                and any(name in ambiguous_names for name in buckets[key][2])
+            )),
         )
         for key in order
     )

@@ -290,6 +290,8 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         self.assertNotEqual(identities[id(moto_rows[0])], identities[id(moto_rows[1])])
         self.assertEqual(tvg_index["movistarplus.dazmot"]["id"], moto_rows[0]["id"])
 
+        if not hasattr(epg_matching, "build_epg_name_matching_indexes"):
+            self.skipTest("the official Dispatcharr matcher does not expose fork alias indexes")
         exact, ambiguous = epg_matching.build_epg_name_matching_indexes(catalog)
         self.assertEqual(exact["dazn moto"]["tvg_id"], "movistarplus.dazmot")
         self.assertEqual(exact["moto gp live"]["tvg_id"], "movistarplus.dazmot")
@@ -916,7 +918,7 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                         dry = Plugin().run("dry_run", {}, context)
                     dry_output = "\n".join(captured.output)
                     self.assertEqual(dry["status"], "success", dry)
-                    self.assertIn("not proven equivalent", dry_output.casefold())
+                    self.assertIn("fusion blocked", dry_output.casefold())
                     self.assertEqual(self._fusion_database_state(), before)
                     self.assertEqual((Path(data_dir) / "state.json").read_bytes(), state_before)
 
@@ -1015,6 +1017,8 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
                     ).values_list("stream_id", flat=True)), {stream.pk for stream in streams})
 
     def test_production_aliases_unindexed_stream_ids_recover_ten_identity_fusions(self):
+        if not any(field.name == "alternative_names" for field in EPGData._meta.fields):
+            self.skipTest("alternative_names exists only in this Dispatcharr fork")
         """Reproduce and protect the reported production catalog/stream shape.
 
         Existing channels have canonical EPG associations, but their six linked

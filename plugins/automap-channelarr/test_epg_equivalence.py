@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import unittest
 import io
+import json
+from types import SimpleNamespace
+import sys
 import tempfile
+import types
 import zipfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from epg_equivalence import (
@@ -18,7 +23,10 @@ from epg_equivalence import (
     _schedule_candidate_pairs,
     _validate_zip_directory,
     compare_schedules,
+    compare_declared_schedule_coherence,
     compare_tvg_id_pairs,
+    read_xmltv_evidence,
+    _source_grant_key,
 )
 
 
@@ -143,6 +151,158 @@ class ScheduleEquivalenceTests(unittest.TestCase):
         partial = self.baseline[:9]
         result = compare_schedules(self.baseline, partial, self.now)
         self.assertNotEqual(result.result, DIFFERENT)
+
+    def test_explicit_generator_declaration_proves_sparse_but_complete_clone_group(self):
+        left, right = "sports.original", "sports.clone"
+        group = [left, right]
+        marker = "dispatcharr-equivalent-ids-v1:" + json.dumps(
+            group, ensure_ascii=True, separators=(",", ":"),
+        ).encode("utf-8").hex()
+        rows = [
+            (left, f'<channel id="{left}"><display-name>A</display-name><!--{marker}--></channel>'),
+            (right, f'<channel id="{right}"><display-name>B</display-name><!--{marker}--></channel>'),
+        ]
+        start = (self.now - timedelta(hours=1)).strftime("%Y%m%d%H%M%S %z")
+        stop = (self.now + timedelta(hours=1)).strftime("%Y%m%d%H%M%S %z")
+        programmes = "".join(
+            f'<programme start="{start}" stop="{stop}" '
+            f'channel="{tvg_id}"><title>Generic sports</title></programme>'
+            for tvg_id in group
+        )
+        data = ('<?xml version="1.0"?><tv>' + "".join(value for _key, value in rows)
+                + programmes + "</tv>").encode()
+        fake_tasks = types.ModuleType("apps.epg.tasks")
+        fake_tasks._HTML_ENTITY_DOCTYPE = b""
+        fake_tasks.parse_xmltv_time = lambda value: datetime.strptime(
+            value, "%Y%m%d%H%M%S %z",
+        ).replace(tzinfo=timezone.utc)
+        fake_apps = types.ModuleType("apps")
+        fake_epg = types.ModuleType("apps.epg")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "guide.xml"
+            path.write_bytes(data)
+            with patch.dict(sys.modules, {
+                "apps": fake_apps, "apps.epg": fake_epg, "apps.epg.tasks": fake_tasks,
+            }):
+                schedules, declarations = read_xmltv_evidence(path, set(group), self.now)
+        self.assertEqual(len(schedules[left]), 1)
+        self.assertEqual(declarations, (tuple(sorted(group)),))
+
+    def test_sparse_explicit_equivalence_maps_only_after_verified_declaration(self):
+        left, right = "sports.original", "sports.clone"
+        rows = {left: {"id": 1, "tvg_id": left}, right: {"id": 2, "tvg_id": right}}
+        sparse = schedule(self.now, count=3)
+        with (
+            patch("epg_equivalence._load_database_schedules",
+                  return_value=({left: sparse, right: sparse}, {})),
+            patch("epg_equivalence._load_local_xmltv_schedules",
+                  return_value=({left: sparse, right: sparse}, {left, right}, ((left, right),))),
+        ):
+            identities = compare_tvg_id_pairs(((left, right),), rows, self.now)
+        self.assertEqual(set(identities.values()), {
+            ("schedule_equivalent", tuple(sorted((left, right)))),
+        })
+
+    def test_authorized_candidate_sources_are_scanned_even_with_dense_database_rows(self):
+        left, right = "dense.first", "dense.clone"
+        source = SimpleNamespace(pk=71, source_type="xmltv", url="https://guide.test/one.xml")
+        grants = (_source_grant_key(source),)
+        rows = {
+            left: {"id": 1, "tvg_id": left, "epg_source_id": source.pk},
+            right: {"id": 2, "tvg_id": right, "epg_source_id": source.pk},
+        }
+        dense = schedule(self.now)
+        with (
+            patch("epg_equivalence._load_database_schedules",
+                  return_value=({left: dense, right: dense}, {source.pk: source})),
+            patch("epg_equivalence._load_local_xmltv_schedules",
+                  return_value=({}, {left, right}, ())) as load_local,
+        ):
+            identities = compare_tvg_id_pairs(((left, right),), rows, self.now, grants)
+        self.assertEqual(load_local.call_args.args[0], {left, right})
+        self.assertEqual(len(set(identities.values())), 1)
+
+    def test_incomplete_xmltv_fallback_preserves_database_schedule_evidence(self):
+        left, right = "fallback.first", "fallback.clone"
+        source = SimpleNamespace(pk=72, source_type="xmltv", url="https://guide.test/two.xml")
+        grants = (_source_grant_key(source),)
+        rows = {
+            left: {"id": 1, "tvg_id": left, "epg_source_id": source.pk},
+            right: {"id": 2, "tvg_id": right, "epg_source_id": source.pk},
+        }
+        dense = schedule(self.now)
+        with (
+            patch("epg_equivalence._load_database_schedules",
+                  return_value=({left: dense, right: dense}, {source.pk: source})),
+            patch("epg_equivalence._load_local_xmltv_schedules",
+                  return_value=({}, {left, right}, ())),
+        ):
+            identities = compare_tvg_id_pairs(((left, right),), rows, self.now, grants)
+        self.assertEqual(len(set(identities.values())), 1)
+
+    def test_source_grant_changes_when_source_origin_changes(self):
+        original = SimpleNamespace(
+            pk=12, source_type="xmltv", url="https://guide.test/one.xml",
+        )
+        changed = SimpleNamespace(
+            pk=12, source_type="xmltv", url="https://guide.test/two.xml",
+        )
+        replacement = SimpleNamespace(
+            pk=13, source_type="xmltv", url=original.url,
+        )
+        self.assertNotEqual(_source_grant_key(original), _source_grant_key(changed))
+        self.assertNotEqual(_source_grant_key(original), _source_grant_key(replacement))
+
+    def test_xmltv_casefold_collisions_reject_schedules_and_declarations(self):
+        left, right = "sports.id", "SPORTS.ID"
+        marker = "dispatcharr-equivalent-ids-v1:" + json.dumps(
+            [left, right], separators=(",", ":"),
+        ).encode().hex()
+        start = (self.now - timedelta(hours=1)).strftime("%Y%m%d%H%M%S %z")
+        stop = (self.now + timedelta(hours=1)).strftime("%Y%m%d%H%M%S %z")
+        data = (
+            f'<tv><channel id="{left}"><!--{marker}--></channel>'
+            f'<channel id="{right}"><!--{marker}--></channel>'
+            f'<programme start="{start}" stop="{stop}" channel="{left}"><title>A</title></programme>'
+            f'<programme start="{start}" stop="{stop}" channel="{right}"><title>A</title></programme></tv>'
+        ).encode()
+        fake_tasks = types.ModuleType("apps.epg.tasks")
+        fake_tasks._HTML_ENTITY_DOCTYPE = b""
+        fake_tasks.parse_xmltv_time = lambda value: datetime.strptime(
+            value, "%Y%m%d%H%M%S %z",
+        ).replace(tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "guide.xml"
+            path.write_bytes(data)
+            with patch.dict(sys.modules, {
+                "apps": types.ModuleType("apps"),
+                "apps.epg": types.ModuleType("apps.epg"),
+                "apps.epg.tasks": fake_tasks,
+            }):
+                schedules, declarations = read_xmltv_evidence(path, {left, right}, self.now)
+        self.assertEqual(schedules, {})
+        self.assertEqual(declarations, ())
+
+    def test_current_contradictory_schedule_vetoes_explicit_equivalence(self):
+        left, right = "sports.original", "sports.clone"
+        rows = {left: {"id": 1, "tvg_id": left}, right: {"id": 2, "tvg_id": right}}
+        first = schedule(self.now)
+        conflicting = schedule(self.now, changed=6)
+        with (
+            patch("epg_equivalence._load_database_schedules",
+                  return_value=({left: first, right: conflicting}, {})),
+            patch("epg_equivalence._load_local_xmltv_schedules",
+                  return_value=({left: first, right: first}, {left, right}, ((left, right),))),
+        ):
+            identities = compare_tvg_id_pairs(((left, right),), rows, self.now)
+        self.assertNotIn(left, identities)
+        self.assertNotIn(right, identities)
+
+    def test_sparse_declared_schedule_still_rejects_an_overlapping_conflicting_title(self):
+        left = schedule(self.now, count=3)
+        right = schedule(self.now, count=3, changed=1)
+        result = compare_declared_schedule_coherence(left, right, self.now)
+        self.assertEqual(result.result, DIFFERENT)
 
     def test_shared_time_with_different_programme_is_a_contradiction(self):
         result = compare_schedules(

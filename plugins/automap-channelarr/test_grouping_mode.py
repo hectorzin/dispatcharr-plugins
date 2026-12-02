@@ -17,6 +17,7 @@ _PLUGIN_DIR = Path(__file__).parent
 _package = types.ModuleType("automap_channelarr")
 _package.__path__ = [str(_PLUGIN_DIR)]
 sys.modules.setdefault("automap_channelarr", _package)
+sys.modules.setdefault("fcntl", types.ModuleType("fcntl"))
 
 from automap_channelarr.config import load_config  # noqa: E402
 from automap_channelarr.names import StreamInfo, build_channel_entries  # noqa: E402
@@ -27,7 +28,14 @@ from automap_channelarr.planner import (  # noqa: E402
     MergeChannels,
     Snapshot,
     UpdateChannel,
+    _channel_identity_relation,
+    _suggest_epg_id,
     plan,
+)
+from automap_channelarr.plugin import _schedule_identity_candidates  # noqa: E402
+from automap_channelarr.identity_resolution import (  # noqa: E402
+    catalog_name_identity_index,
+    catalog_row_identities,
 )
 from automap_channelarr.state import MappingState  # noqa: E402
 
@@ -59,6 +67,144 @@ def grouped(streams, name_only_marker=...):
 
 
 class GroupingModeTests(unittest.TestCase):
+    def test_epg_name_index_preserves_primary_and_alternate_name_ambiguity(self):
+        catalog = (
+            {
+                "id": 11, "tvg_id": "guide.a", "name": "Shared Primary",
+                "alternative_names": ["Shared Alias"], "epg_source_priority": 10,
+                "epg_source_id": 2,
+            },
+            {
+                "id": 12, "tvg_id": "guide.b", "name": "Other Primary",
+                "alternative_names": ["Shared Alias"], "epg_source_priority": 5,
+                "epg_source_id": 1,
+            },
+        )
+        identities = {11: ("tvg_id", "guide.a"), 12: ("tvg_id", "guide.b")}
+        name_ids, ambiguous, candidates = catalog_name_identity_index(catalog, identities)
+        self.assertIsNone(name_ids["shared alias"])
+        self.assertIn("shared alias", ambiguous)
+        self.assertEqual(candidates["shared alias"], frozenset(identities.values()))
+
+        shared = ("schedule_equivalent", ("guide.a", "guide.b"))
+        equivalent_ids, equivalent_ambiguous, equivalent_candidates = (
+            catalog_name_identity_index(catalog, {11: shared, 12: shared})
+        )
+        self.assertEqual(equivalent_ids["shared alias"], 11)
+        self.assertNotIn("shared alias", equivalent_ambiguous)
+        self.assertEqual(equivalent_candidates["shared alias"], frozenset({shared}))
+        snapshot = Snapshot(
+            epg_ids={"guide.b": 12},
+            epg_identity_by_id={11: shared, 12: shared},
+            epg_name_ids=equivalent_ids,
+            ambiguous_epg_names=equivalent_ambiguous,
+        )
+        self.assertEqual(_suggest_epg_id("Shared Alias", "guide.b", snapshot), 12)
+
+    def test_epg_name_index_rejects_names_shared_by_incompatible_primary_identities(self):
+        catalog = (
+            {"id": 21, "tvg_id": "one", "name": "Shared", "alternative_names": []},
+            {"id": 22, "tvg_id": "two", "name": "Shared", "alternative_names": []},
+        )
+        identities = {21: ("tvg_id", "one"), 22: ("tvg_id", "two")}
+        name_ids, ambiguous, _candidates = catalog_name_identity_index(catalog, identities)
+        self.assertIsNone(name_ids["shared"])
+        self.assertIn("shared", ambiguous)
+        snapshot = Snapshot(
+            epg_ids={"two": 22}, epg_name_ids=name_ids,
+            ambiguous_epg_names=ambiguous,
+        )
+        self.assertEqual(_suggest_epg_id("Shared", "two", snapshot), 22)
+
+    def test_unknown_same_name_streams_fall_back_together_across_raw_ids(self):
+        entries = build_channel_entries((
+            StreamInfo(1, "M+ Drama 2", "moviestardrama.es"),
+            StreamInfo(2, "M+ Drama 2 HD", "moviestardrama.es"),
+            StreamInfo(3, "M+ Drama 2 4K", ""),
+            StreamInfo(4, "M+ Drama 2 UHD", "ext"),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(entries), 1)
+        self.assertIsNone(entries[0].epg_identity)
+        self.assertFalse(entries[0].epg_conflict)
+        self.assertEqual({item.id for item in entries[0].streams}, {1, 2, 3, 4})
+
+    def test_unknown_name_fallback_cannot_bridge_two_known_epg_identities(self):
+        entries = build_channel_entries((
+            StreamInfo(1, "Shared Channel", "guide.a", epg_identity=("tvg_id", "guide.a")),
+            StreamInfo(2, "Shared Channel HD", "guide.b", epg_identity=("tvg_id", "guide.b")),
+            StreamInfo(3, "Shared Channel 4K", "unknown.a"),
+            StreamInfo(4, "Shared Channel UHD", ""),
+            StreamInfo(5, "Shared Channel SD", "ext"),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(entries), 3)
+        known = {entry.epg_identity for entry in entries if entry.epg_identity}
+        self.assertEqual(known, {("tvg_id", "guide.a"), ("tvg_id", "guide.b")})
+        unknown = [entry for entry in entries if entry.epg_identity is None]
+        self.assertEqual(len(unknown), 1)
+        self.assertTrue(all(entry.epg_conflict for entry in unknown))
+        self.assertEqual({stream.id for stream in unknown[0].streams}, {3, 4, 5})
+
+    def test_epg_identity_relation_separates_unknown_from_different(self):
+        identity = ("schedule_equivalent", ("epg-a", "epg-b"))
+        unknown = ChannelInfo(1, "unknown", "Unknown", 1, epg_data_id=99)
+        different = ChannelInfo(
+            2, "different", "Different", 2, epg_data_id=98,
+            epg_identity=("tvg_id", "unrelated"),
+        )
+        equivalent = ChannelInfo(
+            3, "equivalent", "Equivalent", 3, epg_data_id=97,
+            epg_identity=identity,
+        )
+        self.assertEqual(_channel_identity_relation(unknown, identity), "unknown")
+        self.assertEqual(_channel_identity_relation(different, identity), "different")
+        self.assertEqual(_channel_identity_relation(equivalent, identity), "equivalent")
+
+    def test_equivalence_source_grants_are_empty_by_default_and_validate_format(self):
+        config, errors, _warnings = load_config({"rules": "Source = 100"}, set())
+        self.assertEqual(errors, [])
+        self.assertEqual(config.authorized_equivalence_sources, ())
+        config, errors, _warnings = load_config({
+            "rules": "Source = 100",
+            "authorized_equivalence_sources": "12:" + ("a" * 64),
+        }, set())
+        self.assertEqual(errors, [])
+        self.assertEqual(config.authorized_equivalence_sources, ((12, "a" * 64),))
+        config, errors, _warnings = load_config({
+            "rules": "Source = 100", "authorized_equivalence_sources": "12:bad",
+        }, set())
+        self.assertIsNone(config)
+        self.assertTrue(any("source-id:origin-sha256" in error for error in errors))
+
+    def test_conflicted_stream_evidence_cannot_be_voted_into_an_identity(self):
+        config = make_config(grouping_mode="epg_identity_name")
+        identity = ("tvg_id", "epg-a")
+        entries = build_channel_entries((
+            StreamInfo(1, "Shared Channel", "a", epg_identity=identity),
+            StreamInfo(2, "Shared Channel HD", None, epg_conflict=True),
+        ), config)
+        self.assertEqual(len(entries), 2)
+        unresolved = next(entry for entry in entries if entry.epg_conflict)
+        self.assertIsNone(unresolved.epg_identity)
+
+    def test_schedule_candidates_include_assignments_from_all_source_groups(self):
+        from types import SimpleNamespace
+
+        rule = SimpleNamespace(
+            target="Combined", groups=((None, "Primary"), (None, "Secondary")),
+        )
+        candidates = _schedule_identity_candidates(
+            config=None,
+            rules=(rule,),
+            group_ids={"Primary": 1, "Secondary": 2, "Combined": 3},
+            streams={(None, "Primary"): ({"id": 1, "tvg_id": "chapio"},)},
+            channel_rows=({
+                "channel_group_id": 2, "tvg_id": None, "epg_data_id": 9,
+            },),
+            catalog=({"id": 9, "tvg_id": "mligadecampeones.es"},),
+            epg_by_tvg_id={"chapio": {}, "mligadecampeones.es": {}},
+        )
+        self.assertEqual(candidates, (("chapio", "mligadecampeones.es"),))
+
     def test_epg_identity_across_rules_uses_textual_priority_not_start_number(self):
         config, errors, _warnings = load_config({
             "rules": "SPORT = 5000\n4K = 3000",
@@ -359,17 +505,57 @@ class GroupingModeTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual({s.id for s in items[0].streams}, {1, 2})
 
-    def test_epg_identity_preserves_name_group_despite_missing_and_conflicting_ids(self):
+    def test_equal_names_with_incompatible_epg_identities_stay_in_separate_groups(self):
+        items = build_channel_entries((
+            StreamInfo(1, "Shared", "one", epg_identity=("tvg_id", "one")),
+            StreamInfo(2, "Shared HD", "two", epg_identity=("tvg_id", "two")),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 2)
+        self.assertEqual({item.epg_identity for item in items}, {
+            ("tvg_id", "one"), ("tvg_id", "two"),
+        })
+
+    def test_unidentified_same_name_streams_are_not_assigned_among_multiple_identities(self):
+        items = build_channel_entries((
+            StreamInfo(1, "Shared", "one", epg_identity=("tvg_id", "one")),
+            StreamInfo(2, "Shared", "two", epg_identity=("tvg_id", "two")),
+            StreamInfo(3, "Shared", None),
+        ), make_config(grouping_mode="epg_identity_name"))
+        unresolved = next(item for item in items if 3 in {s.id for s in item.streams})
+        self.assertTrue(unresolved.epg_conflict)
+        self.assertIsNone(unresolved.epg_identity)
+        self.assertEqual({s.id for s in unresolved.streams}, {3})
+
+    def test_unresolved_streams_can_still_group_by_equal_raw_tvg_id(self):
+        items = build_channel_entries((
+            StreamInfo(1, "Provider Label One", "shared.raw.id"),
+            StreamInfo(2, "Provider Label Two", "shared.raw.id"),
+        ), make_config(grouping_mode="epg_identity_name"))
+        self.assertEqual(len(items), 1)
+        self.assertIsNone(items[0].epg_identity)
+        self.assertEqual({stream.id for stream in items[0].streams}, {1, 2})
+
+    def test_catalog_casefold_collision_keeps_rows_as_distinct_identities(self):
+        identities = catalog_row_identities((
+            {"id": 1, "tvg_id": "Channel.ID"},
+            {"id": 2, "tvg_id": "channel.id"},
+        ))
+        self.assertNotEqual(identities[1], identities[2])
+
+    def test_epg_identity_separates_conflicting_ids_and_keeps_unambiguous_name_fallback(self):
         items = build_channel_entries((
             StreamInfo(1, "Same HD", "id-a", epg_identity=("id", "a")),
             StreamInfo(2, "Same HD", "id-b", epg_identity=("id", "b")),
             StreamInfo(3, "No EPG HD"),
             StreamInfo(4, "No EPG"),
         ), make_config(grouping_mode="epg_identity_name"))
-        self.assertEqual(len(items), 2)
-        same_name = next(item for item in items if item.name == "Same")
-        self.assertEqual({stream.id for stream in same_name.streams}, {1, 2})
-        self.assertIsNone(same_name.epg_identity)
+        self.assertEqual(len(items), 3)
+        self.assertEqual({frozenset(s.id for s in item.streams) for item in items}, {
+            frozenset({1}), frozenset({2}), frozenset({3, 4}),
+        })
+        self.assertEqual({item.epg_identity for item in items if item.epg_identity}, {
+            ("id", "a"), ("id", "b"),
+        })
 
     def test_name_group_keeps_all_fourteen_streams_when_only_six_have_identity(self):
         items = build_channel_entries(tuple(
@@ -397,7 +583,7 @@ class GroupingModeTests(unittest.TestCase):
             StreamInfo(3, "Name A", "a", epg_identity=("id", "a")),
             StreamInfo(4, "Name B", "b", epg_identity=("id", "b")),
         ), make_config(grouping_mode="epg_identity_name"))
-        self.assertEqual(len(items), 3)
+        self.assertEqual(len(items), 2)
         self.assertEqual({stream.id for entry in items for stream in entry.streams}, {1, 2, 3, 4})
 
     def test_conflict_warning_count_does_not_scale_with_independent_pool_identities(self):

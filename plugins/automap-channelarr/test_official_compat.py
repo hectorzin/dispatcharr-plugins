@@ -22,6 +22,8 @@ except RuntimeError:
 
 from django.test import TestCase  # noqa: E402
 from django.db import connection  # noqa: E402
+from apps.plugins.loader import LoadedPlugin, PluginManager  # noqa: E402
+from apps.plugins.models import PluginConfig  # noqa: E402
 
 from apps.channels import epg_matching  # noqa: E402
 from apps.channels.models import Channel, ChannelGroup, ChannelStream, Stream  # noqa: E402
@@ -35,10 +37,15 @@ _package.__path__ = [str(_plugin_dir)]
 sys.modules.setdefault("automap_channelarr", _package)
 from automap_channelarr.config import load_config  # noqa: E402
 from automap_channelarr.names import build_channel_entries  # noqa: E402
-from automap_channelarr.plugin import Plugin, _read_snapshot  # noqa: E402
+from automap_channelarr.plugin import (  # noqa: E402
+    Plugin, _read_snapshot, _schedule_identity_candidates,
+    _live_stream_identities, _revalidate_schedule_identity,
+)
+from automap_channelarr.planner import _suggest_epg_id  # noqa: E402
 from automap_channelarr.state import MappingState, save_state  # noqa: E402
 from automap_channelarr.epg_equivalence import (  # noqa: E402
-    compare_schedules, read_xmltv_schedules,
+    compare_schedules, read_xmltv_evidence, read_xmltv_schedules,
+    _source_grant_key,
 )
 
 
@@ -92,6 +99,11 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
         self.ambiguous_b = EPGData.objects.create(
             epg_source=source, tvg_id="collision.b", name="Shared Primary",
         )
+        if any(field.name == "alternative_names" for field in EPGData._meta.fields):
+            self.ambiguous_a.alternative_names = ["Shared Alias"]
+            self.ambiguous_a.save(update_fields=["alternative_names"])
+            self.ambiguous_b.alternative_names = ["Shared Alias"]
+            self.ambiguous_b.save(update_fields=["alternative_names"])
 
         account = M3UAccount.objects.create(name="Official compatibility account")
         group = ChannelGroup.objects.create(name="Official compatibility group")
@@ -141,6 +153,60 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
         self.assertEqual(snapshot.epg_name_ids["movies prime"], self.movies.id)
         self.assertIsNone(snapshot.epg_name_ids["shared primary"])
         self.assertIn("shared primary", snapshot.ambiguous_epg_names)
+        if any(field.name == "alternative_names" for field in EPGData._meta.fields):
+            self.assertIsNone(snapshot.epg_name_ids["shared alias"])
+            self.assertIn("shared alias", snapshot.ambiguous_epg_names)
+
+    def test_accredited_shared_names_resolve_identically_for_planning_and_revalidation(self):
+        identity = ("schedule_equivalent", ("collision.a", "collision.b"))
+        with patch(
+            "automap_channelarr.plugin.compare_tvg_id_pairs",
+            return_value={"collision.a": identity, "collision.b": identity},
+        ):
+            _config, snapshot = self._snapshot("epg_identity_name")
+        self.assertEqual(snapshot.epg_name_ids["shared primary"], self.ambiguous_a.id)
+        self.assertNotIn("shared primary", snapshot.ambiguous_epg_names)
+        self.assertEqual(snapshot.streams[(None, self.group_name)][-1].epg_identity, identity)
+        self.assertEqual(
+            _suggest_epg_id("Shared Primary", "collision.b", snapshot),
+            self.ambiguous_b.id,
+        )
+        catalog, _index = epg_matching.build_epg_matching_catalog()
+        live = _live_stream_identities({
+            snapshot.streams[(None, self.group_name)][-1].id,
+        }, catalog, identity)
+        stream_id = snapshot.streams[(None, self.group_name)][-1].id
+        self.assertEqual(live[stream_id], identity)
+
+    def test_authorization_setting_persists_through_plugin_manager_configuration_path(self):
+        field = next(
+            item for item in Plugin.fields
+            if item.get("id") == "authorized_equivalence_sources"
+        )
+        self.assertEqual(field.get("default"), "")
+        config, errors, _warnings = load_config({"rules": f"{self.group_name} = 100"}, set())
+        self.assertFalse(errors)
+        self.assertEqual(config.authorized_equivalence_sources, ())
+
+        plugin_config = PluginConfig.objects.create(
+            key="automap_channelarr", name="Automap Channelarr", settings={},
+        )
+        manager = object.__new__(PluginManager)
+        manager.get_plugin = lambda _key: LoadedPlugin(
+            key="automap_channelarr", name=Plugin.name, fields=Plugin.fields,
+        )
+        authorization = "42:" + ("b" * 64)
+        persisted = manager.update_settings(
+            "automap_channelarr", {"authorized_equivalence_sources": authorization},
+        )
+        plugin_config.refresh_from_db()
+        self.assertEqual(persisted["authorized_equivalence_sources"], authorization)
+        self.assertEqual(plugin_config.settings["authorized_equivalence_sources"], authorization)
+        config, errors, _warnings = load_config(
+            {"rules": f"{self.group_name} = 100", **plugin_config.settings}, set(),
+        )
+        self.assertFalse(errors)
+        self.assertEqual(config.authorized_equivalence_sources, ((42, "b" * 64),))
 
     def test_official_cross_group_epg_identity_uses_first_textual_rule_destination(self):
         account = M3UAccount.objects.create(name="Official cross-rule account")
@@ -445,6 +511,25 @@ class OfficialDispatcharrCompatibilityTests(TestCase):
 
 
 class OfficialScheduleEquivalenceIntegrationTests(TestCase):
+    def test_identity_candidates_include_assigned_epg_from_each_source_group(self):
+        from types import SimpleNamespace
+
+        rule = SimpleNamespace(
+            target="Combined", groups=((None, "Primary"), (None, "Secondary")),
+        )
+        candidates = _schedule_identity_candidates(
+            config=None,
+            rules=(rule,),
+            group_ids={"Primary": 1, "Secondary": 2, "Combined": 3},
+            streams={(None, "Primary"): ({"id": 1, "tvg_id": "chapio"},)},
+            channel_rows=({
+                "channel_group_id": 2, "tvg_id": None, "epg_data_id": 9,
+            },),
+            catalog=({"id": 9, "tvg_id": "mligadecampeones.es"},),
+            epg_by_tvg_id={"chapio": {}, "mligadecampeones.es": {}},
+        )
+        self.assertEqual(candidates, (("chapio", "mligadecampeones.es"),))
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -453,6 +538,7 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
     def setUp(self):
         self.source = EPGSource.objects.create(
             name="Official schedule evidence", source_type="xmltv", priority=10,
+            url="https://guide.example.invalid/schedule.xml",
             status=EPGSource.STATUS_SUCCESS, updated_at=timezone.now(),
         )
         self.account = M3UAccount.objects.create(name="Schedule evidence account")
@@ -484,6 +570,7 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         )
 
     def _write_xmltv(self, directory, epgs, *, changed_tvg_id=None, count=14,
+                     equivalent_ids=None, declaration_channel_ids=None,
                      step=timedelta(hours=2), duration=timedelta(hours=2)):
         now = timezone.now().replace(microsecond=0)
         start = now - timedelta(hours=12)
@@ -491,11 +578,23 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         with path.open("w", encoding="utf-8") as output:
             output.write('<?xml version="1.0" encoding="UTF-8"?><tv>')
             for epg in epgs:
-                output.write(f'<channel id="{epg.tvg_id}"><display-name>{epg.name}</display-name></channel>')
+                output.write(f'<channel id="{epg.tvg_id}"><display-name>{epg.name}</display-name>')
+                declared_on = declaration_channel_ids or equivalent_ids
+                if equivalent_ids and epg.tvg_id in declared_on:
+                    import json
+                    payload = json.dumps(
+                        sorted(equivalent_ids), ensure_ascii=True, separators=(",", ":"),
+                    ).encode("utf-8").hex()
+                    output.write(f'<!--dispatcharr-equivalent-ids-v1:{payload}-->')
+                output.write('</channel>')
             for epg in epgs:
                 for index in range(count):
                     at = start + step * index
-                    stop = at + duration
+                    programme_duration = (
+                        duration[index]
+                        if isinstance(duration, (tuple, list)) else duration
+                    )
+                    stop = at + programme_duration
                     title = (
                         f"Regional interruption {index}"
                         if epg.tvg_id == changed_tvg_id and index == 6
@@ -513,9 +612,15 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         self.source.save(update_fields=["file_path", "status", "updated_at"])
         return path
 
-    def _snapshot(self):
+    def _snapshot(self, authorize_declarations=False):
+        settings = {
+            "rules": f"{self.group.name} = 301", "grouping_mode": "epg_identity_name",
+        }
+        if authorize_declarations:
+            source_id, digest = _source_grant_key(self.source)
+            settings["authorized_equivalence_sources"] = f"{source_id}:{digest}"
         config, errors, _warnings = load_config(
-            {"rules": f"{self.group.name} = 301", "grouping_mode": "epg_identity_name"}, set(),
+            settings, set(),
         )
         self.assertFalse(errors)
         return _read_snapshot(config), config
@@ -546,8 +651,10 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
         from automap_channelarr.names import build_channel_entries
         entries = build_channel_entries(streams, config)
-        self.assertEqual(len(entries), 1)
-        self.assertTrue(entries[0].epg_conflict)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({entry.epg_identity for entry in entries}, {
+            streams[0].epg_identity, streams[1].epg_identity,
+        })
 
         first_channel = Channel.objects.create(
             channel_number=311, name="Regional Service", tvg_id="regional.first",
@@ -578,7 +685,6 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                 dry = Plugin().run("dry_run", {}, context)
             output = "\n".join(captured.output)
             self.assertEqual(dry["status"], "success", dry)
-            self.assertIn("multiple stream EPG identities are not proven equivalent", output)
             self.assertNotIn("would update", output)
             self.assertNotIn("would merge", output)
 
@@ -612,6 +718,125 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         streams = snapshot.streams[(None, self.group.name)]
         self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
 
+    def test_generator_declaration_proves_sparse_clone_identity_from_current_xmltv(self):
+        first = self._epg("declared.first")
+        clone = self._epg("declared.clone")
+        equivalent_ids = {first.tvg_id, clone.tvg_id}
+        self._stream("Declared Service HD", first.tvg_id)
+        self._stream("Declared Service 4K", clone.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-declared-equivalence-") as directory:
+            self._write_xmltv(directory, (first, clone), count=3, equivalent_ids=equivalent_ids)
+            snapshot, _config = self._snapshot(authorize_declarations=True)
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertEqual(len({stream.epg_identity for stream in streams}), 1)
+        self.assertEqual(streams[0].epg_identity,
+                         ("schedule_equivalent", tuple(sorted(equivalent_ids))))
+
+    def test_generator_declaration_is_ignored_without_an_explicit_source_grant(self):
+        first = self._epg("untrusted.first")
+        clone = self._epg("untrusted.clone")
+        self._stream("Untrusted Service HD", first.tvg_id)
+        self._stream("Untrusted Service 4K", clone.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-untrusted-equivalence-") as directory:
+            self._write_xmltv(
+                directory, (first, clone), count=3,
+                equivalent_ids={first.tvg_id, clone.tvg_id},
+            )
+            snapshot, _config = self._snapshot(authorize_declarations=False)
+        identities = {
+            stream.epg_identity for stream in snapshot.streams[(None, self.group.name)]
+        }
+        self.assertEqual(len(identities), 2)
+
+    def test_deportes2_three_programme_clone_uses_authorized_generator_declaration(self):
+        first = self._epg("mdeportes2.es", name="M+ Deportes 2")
+        clone = self._epg("arthur", name="M+ Deportes 2")
+        first_stream = self._stream("M+ Deportes 2 HD", first.tvg_id)
+        clone_stream = self._stream("M+ Deportes 2 UHD", clone.tvg_id)
+        now = timezone.now().replace(microsecond=0)
+        start = now - timedelta(hours=6)
+        durations = (timedelta(hours=12), timedelta(hours=12), timedelta(hours=2))
+        cursor = start
+        programmes = []
+        for duration in durations:
+            programmes.append(ProgramData(
+                epg=first, start_time=cursor, end_time=cursor + duration,
+                title="M+ Deportes 2",
+            ))
+            cursor += duration
+        ProgramData.objects.bulk_create(programmes)
+        ProgramData.objects.bulk_create([
+            ProgramData(
+                epg=clone, start_time=item.start_time, end_time=item.end_time,
+                title=item.title,
+            )
+            for item in programmes
+        ])
+        with tempfile.TemporaryDirectory(prefix="automap-deportes2-declaration-") as directory:
+            self._write_xmltv(
+                directory, (first, clone), count=3,
+                equivalent_ids={first.tvg_id, clone.tvg_id},
+                step=timedelta(hours=12), duration=durations,
+            )
+            snapshot, _config = self._snapshot(authorize_declarations=True)
+        identities = {
+            stream.epg_identity
+            for stream in snapshot.streams[(None, self.group.name)]
+        }
+        self.assertEqual(identities, {
+            ("schedule_equivalent", ("arthur", "mdeportes2.es")),
+        })
+        self.assertEqual({first_stream.pk, clone_stream.pk}, {
+            stream.id for stream in snapshot.streams[(None, self.group.name)]
+        })
+
+    def test_exact_catalog_name_resolution_matches_transactional_stream_resolver(self):
+        epg = self._epg("exact.name.id", name="Exact Catalogue Name")
+        stream = self._stream("Exact Catalogue Name", None)
+        snapshot, _config = self._snapshot()
+        planned = snapshot.streams[(None, self.group.name)][0].epg_identity
+        catalog, _index = epg_matching.build_epg_matching_catalog()
+        live = _live_stream_identities({stream.pk}, catalog, planned)
+        self.assertEqual(planned, ("tvg_id", epg.tvg_id))
+        self.assertEqual(live[stream.pk], planned)
+
+    def test_authorized_declaration_is_revalidated_against_current_source_origin(self):
+        first = self._epg("revalidate.first")
+        clone = self._epg("revalidate.clone")
+        self._stream("Revalidation Service HD", first.tvg_id)
+        self._stream("Revalidation Service 4K", clone.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-revalidate-grant-") as directory:
+            self._write_xmltv(
+                directory, (first, clone), count=3,
+                equivalent_ids={first.tvg_id, clone.tvg_id},
+            )
+            snapshot, config = self._snapshot(authorize_declarations=True)
+            identity = snapshot.streams[(None, self.group.name)][0].epg_identity
+            action = types.SimpleNamespace(
+                epg_identity=identity,
+                authorized_equivalence_sources=config.authorized_equivalence_sources,
+            )
+            catalog, _index = epg_matching.build_epg_matching_catalog()
+            self.assertTrue(_revalidate_schedule_identity(action, catalog))
+            self.source.url = "https://guide.example.invalid/replaced.xml"
+            self.source.save(update_fields=["url"])
+            self.assertFalse(_revalidate_schedule_identity(action, catalog))
+
+    def test_generator_declaration_is_rejected_if_not_repeated_for_every_member(self):
+        first = self._epg("partial-declaration.first")
+        clone = self._epg("partial-declaration.clone")
+        self._stream("Partial Declaration HD", first.tvg_id)
+        self._stream("Partial Declaration 4K", clone.tvg_id)
+        with tempfile.TemporaryDirectory(prefix="automap-partial-declaration-") as directory:
+            self._write_xmltv(
+                directory, (first, clone), count=3,
+                equivalent_ids={first.tvg_id, clone.tvg_id},
+                declaration_channel_ids={first.tvg_id},
+            )
+            snapshot, _config = self._snapshot()
+        streams = snapshot.streams[(None, self.group.name)]
+        self.assertNotEqual(streams[0].epg_identity, streams[1].epg_identity)
+
     def test_programdata_is_used_before_local_files_are_read(self):
         first = self._epg("db.first")
         second = self._epg("db.second")
@@ -621,7 +846,7 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         self._stream("Database Service 4K", "db.second")
 
         with patch(
-            "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+            "automap_channelarr.epg_equivalence.read_xmltv_evidence",
             side_effect=AssertionError("database evidence was sufficient"),
         ):
             snapshot, _config = self._snapshot()
@@ -653,8 +878,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
             self.source.file_path = str(path)
             self.source.save(update_fields=["file_path"])
             with patch(
-                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
-                wraps=read_xmltv_schedules,
+                "automap_channelarr.epg_equivalence.read_xmltv_evidence",
+                wraps=read_xmltv_evidence,
             ) as parse_file:
                 snapshot, _config = self._snapshot()
             self.assertEqual(parse_file.call_count, 1)
@@ -721,8 +946,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                         self.source.updated_at = timezone.now() - timedelta(minutes=5)
                     self.source.save(update_fields=["is_active", "status", "updated_at"])
                     with patch(
-                        "automap_channelarr.epg_equivalence.read_xmltv_schedules",
-                        wraps=read_xmltv_schedules,
+                        "automap_channelarr.epg_equivalence.read_xmltv_evidence",
+                        wraps=read_xmltv_evidence,
                     ) as parser:
                         snapshot, _config = self._snapshot()
                     streams = snapshot.streams[(None, self.group.name)]
@@ -739,7 +964,7 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         self._stream("Refreshing Service 4K", second.tvg_id)
         with tempfile.TemporaryDirectory(prefix="automap-refresh-race-") as directory:
             self._write_xmltv(directory, (first, second))
-            original_reader = read_xmltv_schedules
+            original_reader = read_xmltv_evidence
 
             def mark_refreshing(path, tvg_ids, now):
                 parsed = original_reader(path, tvg_ids, now)
@@ -749,7 +974,7 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                 return parsed
 
             with patch(
-                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
+                "automap_channelarr.epg_equivalence.read_xmltv_evidence",
                 side_effect=mark_refreshing,
             ) as parser:
                 snapshot, _config = self._snapshot()
@@ -788,8 +1013,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
             self.source.updated_at = timezone.now() - timedelta(minutes=5)
             self.source.save(update_fields=["updated_at"])
             with patch(
-                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
-                wraps=read_xmltv_schedules,
+                "automap_channelarr.epg_equivalence.read_xmltv_evidence",
+                wraps=read_xmltv_evidence,
             ) as parser:
                 snapshot, _config = self._snapshot()
             self.assertEqual(parser.call_count, 0)
@@ -808,8 +1033,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
             # newer contradictory schedule into ProgramData.
             self._write_xmltv(directory, (first, second))
             with patch(
-                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
-                wraps=read_xmltv_schedules,
+                "automap_channelarr.epg_equivalence.read_xmltv_evidence",
+                wraps=read_xmltv_evidence,
             ) as parser:
                 snapshot, _config = self._snapshot()
             self.assertEqual(parser.call_count, 0)
@@ -868,6 +1093,55 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
         self.assertEqual(
             set(ChannelStream.objects.filter(channel=survivor).values_list("stream_id", flat=True)),
             {stream_first.pk, stream_second.pk},
+        )
+
+    def test_champions_equivalence_fuses_assigned_and_stream_anchored_channels(self):
+        first = self._epg("chapio")
+        second = self._epg("mligadecampeones.es")
+        self._programs(first)
+        self._programs(second)
+        streams = [
+            self._stream("Champions provider one", first.tvg_id),
+            self._stream("Champions provider two", second.tvg_id),
+            self._stream("Champions provider three", second.tvg_id),
+        ]
+        channels = [
+            Channel.objects.create(
+                channel_number=number, name=f"Old label {number}",
+                tvg_id=epg.tvg_id if epg else None, epg_data=epg,
+                channel_group=self.group, user_level=0,
+            )
+            for number, epg in ((15, first), (16, second), (10015, None))
+        ]
+        for channel, stream in zip(channels, streams):
+            ChannelStream.objects.create(channel=channel, stream=stream, order=0)
+        config, errors, _warnings = load_config(
+            {"rules": f"{self.group.name} = 15", "grouping_mode": "epg_identity_name"}, set(),
+        )
+        self.assertFalse(errors)
+        state = MappingState()
+        for index, channel in enumerate(channels):
+            state = state.remember(config.rules[0].pool_id, f"owned-{index}", str(channel.uuid))
+        with tempfile.TemporaryDirectory(prefix="automap-champions-identity-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run(
+                "run_now", {},
+                {
+                    "logger": logging.getLogger("automap-champions-identity"),
+                    "settings": {
+                        "rules": f"{self.group.name} = 15",
+                        "grouping_mode": "epg_identity_name",
+                    },
+                    "data_dir": data_dir,
+                },
+            )
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(Channel.objects.filter(channel_group=self.group).count(), 1)
+        survivor = Channel.objects.get(channel_group=self.group)
+        self.assertEqual(survivor.channel_number, 15)
+        self.assertEqual(
+            set(ChannelStream.objects.filter(channel=survivor).values_list("stream_id", flat=True)),
+            {stream.pk for stream in streams},
         )
 
     def test_real_dry_run_with_schedule_evidence_does_not_write_database_or_state(self):
@@ -1147,8 +1421,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
             self.source.save(update_fields=["file_path", "status", "updated_at"])
 
             with patch(
-                "automap_channelarr.epg_equivalence.read_xmltv_schedules",
-                wraps=read_xmltv_schedules,
+                "automap_channelarr.epg_equivalence.read_xmltv_evidence",
+                wraps=read_xmltv_evidence,
             ) as parse_file:
                 started = time.perf_counter()
                 snapshot, _config = self._snapshot()
@@ -1200,8 +1474,8 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
 
             with (
                 patch(
-                    "automap_channelarr.epg_equivalence.read_xmltv_schedules",
-                    wraps=read_xmltv_schedules,
+                    "automap_channelarr.epg_equivalence.read_xmltv_evidence",
+                    wraps=read_xmltv_evidence,
                 ) as parse_file,
                 patch(
                     "automap_channelarr.epg_equivalence.compare_schedules",

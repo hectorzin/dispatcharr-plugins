@@ -28,6 +28,11 @@ from .epg_equivalence import (
     compare_tvg_id_pairs,
     is_schedule_identity,
 )
+from .identity_resolution import (
+    catalog_name_identity_index,
+    catalog_row_identities,
+    resolve_epg_evidence,
+)
 from .names import (
     StreamInfo, clean_display_name, normalize_name_only_key, valid_tvg_id,
 )
@@ -168,14 +173,8 @@ def _read_snapshot(config):
     streams = {}
     from apps.channels import epg_matching
     catalog, epg_tvg_index = epg_matching.build_epg_matching_catalog()
-    raw_identity_by_row = {
-        id(row): (
-            ("tvg_id", valid_tvg_id(row.get("tvg_id")))
-            if valid_tvg_id(row.get("tvg_id"))
-            else ("id", row["id"])
-        )
-        for row in catalog
-    }
+    catalog_identities = catalog_row_identities(catalog)
+    raw_identity_by_row = {id(row): catalog_identities[row["id"]] for row in catalog}
     clashes = set()
     for rule in rules:
         for account, group in rule.groups:
@@ -201,11 +200,23 @@ def _read_snapshot(config):
     ))
 
     schedule_equivalent_ids = {}
+    raw_ids_by_normalized = {}
+    for row in catalog:
+        tvg_id = row.get("tvg_id")
+        normalized = valid_tvg_id(tvg_id)
+        if normalized:
+            raw_ids_by_normalized.setdefault(normalized, set()).add(tvg_id.strip())
+    ambiguous_normalized_ids = {
+        normalized for normalized, raw_ids in raw_ids_by_normalized.items()
+        if len(raw_ids) > 1
+    }
     normalized_epg_catalog = {
         valid_tvg_id(tvg_id): row
         for tvg_id, row in epg_tvg_index.items()
-        if valid_tvg_id(tvg_id)
+        if valid_tvg_id(tvg_id) and valid_tvg_id(tvg_id) not in ambiguous_normalized_ids
     }
+    if ambiguous_normalized_ids:
+        raw_identity_by_row = {id(row): catalog_identities[row["id"]] for row in catalog}
     if config.grouping_mode == "epg_identity_name":
         candidate_groups = _schedule_identity_candidates(
             config, config.rules, group_ids, streams, channel_rows, catalog,
@@ -213,7 +224,7 @@ def _read_snapshot(config):
         )
         schedule_equivalent_ids = compare_tvg_id_pairs(
             candidate_groups, normalized_epg_catalog,
-            datetime.now(dt_timezone.utc),
+            datetime.now(dt_timezone.utc), config.authorized_equivalence_sources,
         )
 
     def identity_for_row(epg_row):
@@ -237,8 +248,10 @@ def _read_snapshot(config):
     epg_identity_by_tvg = {}
     for row in catalog:
         tvg_id = valid_tvg_id(row.get("tvg_id"))
-        if tvg_id:
+        if tvg_id and tvg_id not in ambiguous_normalized_ids:
             epg_identity_by_tvg.setdefault(tvg_id, set()).add(row_identity.get(id(row)))
+        elif tvg_id:
+            epg_identity_by_tvg.setdefault(tvg_id, set()).add(("id", row["id"]))
 
     channels = {}
     for row in channel_rows:
@@ -282,10 +295,14 @@ def _read_snapshot(config):
     # below requires a direct link and an exact meaningful TVG-ID match.
     for stream_rows in streams.values():
         for row in stream_rows:
-            identities = by_tvg_identity.get(valid_tvg_id(row.get("tvg_id")), set())
-            if not identities:
-                identities = name_candidates.get((row.get("name") or "").strip().casefold(), set())
-            resolved = next(iter(identities)) if len(identities) == 1 else None
+            tvg_id = valid_tvg_id(row.get("tvg_id"))
+            tvg_candidates = by_tvg_identity.get(tvg_id, set()) if tvg_id else set()
+            name_candidates_for_stream = name_candidates.get(
+                (row.get("name") or "").strip().casefold(), set()
+            )
+            resolved, resolution = resolve_epg_evidence(
+                tvg=tvg_candidates, name=name_candidates_for_stream,
+            )
             if config.grouping_mode == "epg_identity_name":
                 linked_ids = linked_channels_by_stream.get(row["id"], ())
                 linked = [channels.get(channel_id) for channel_id in linked_ids]
@@ -298,16 +315,19 @@ def _read_snapshot(config):
                     if channel is not None
                     and channel.epg_data_id is not None
                     and not channel.epg_conflict
+                    and not channel.epg_evidence_conflict
                     and channel.epg_identity is not None
                 }
-                if (
-                    linked and all(linked)
-                    and all(channel.epg_data_id is not None for channel in linked)
-                    and all(not channel.epg_conflict for channel in linked)
-                    and len(assigned) == 1
-                ):
-                    resolved = next(iter(assigned))
-                elif resolved is None:
+                if len(assigned) > 1:
+                    row["epg_conflict"] = True
+                    row["epg_identity"] = None
+                    continue
+                if assigned:
+                    resolved, resolution = resolve_epg_evidence(
+                        assigned=next(iter(assigned)), tvg=tvg_candidates,
+                        name=name_candidates_for_stream,
+                    )
+                elif resolution == "unknown":
                     # Preserve the unassigned-channel alias fallback, which
                     # requires a direct stream link and exact meaningful ID.
                     stream_tvg_id = valid_tvg_id(row.get("tvg_id"))
@@ -318,6 +338,7 @@ def _read_snapshot(config):
                             if (
                                 channel_tvg_id != stream_tvg_id
                                 or channel.epg_conflict
+                                or channel.epg_evidence_conflict
                                 or channel.epg_identity is None
                             ):
                                 anchored_identities.clear()
@@ -325,7 +346,61 @@ def _read_snapshot(config):
                             anchored_identities.add(channel.epg_identity)
                         if len(anchored_identities) == 1:
                             resolved = next(iter(anchored_identities))
+                            resolution = "known"
+                if config.grouping_mode == "epg_identity_name" and resolution == "conflict":
+                    row["epg_conflict"] = True
+                    resolved = None
             row["epg_identity"] = resolved
+
+    # Resolve unassigned existing channels from their complete set of linked
+    # streams. A single agreed identity can anchor the channel, but distinct
+    # known identities are a contradiction and are never outvoted.
+    if config.grouping_mode == "epg_identity_name":
+        stream_identity_by_id = {
+            row["id"]: row.get("epg_identity")
+            for rows in streams.values() for row in rows
+        }
+        raw_stream_tvg_by_id = {
+            row["id"]: valid_tvg_id(row.get("tvg_id"))
+            for rows in streams.values() for row in rows
+        }
+        for channel_id, channel in tuple(channels.items()):
+            linked_stream_ids = links.get(channel_id, ())
+            linked_identities = {
+                stream_identity_by_id.get(stream_id)
+                for stream_id in linked_stream_ids
+                if stream_identity_by_id.get(stream_id) is not None
+            }
+            if channel.epg_data_id is not None:
+                if channel.epg_identity is not None and any(
+                    identity != channel.epg_identity for identity in linked_identities
+                ):
+                    channels[channel_id] = replace(channel, epg_evidence_conflict=True)
+                continue
+            resolved, resolution = resolve_epg_evidence(
+                tvg=({channel.epg_tvg_identity} if channel.epg_tvg_identity else set()),
+                name=name_candidates.get((channel.name or "").strip().casefold(), set()),
+                streams=linked_identities,
+            )
+            unresolved_raw_stream = any(
+                stream_identity_by_id.get(stream_id) is None
+                and raw_stream_tvg_by_id.get(stream_id)
+                for stream_id in linked_stream_ids
+            )
+            if (
+                resolution == "known" and channel.epg_tvg_identity is None
+                and unresolved_raw_stream
+            ):
+                # One EPG-resolved stream cannot anchor an unassigned channel
+                # when other linked streams carry unresolved, meaningful IDs.
+                resolution = "unknown"
+                resolved = None
+            if resolution == "conflict":
+                channels[channel_id] = replace(channel, epg_evidence_conflict=True)
+            elif resolution == "known":
+                channels[channel_id] = replace(
+                    channel, epg_identity=resolved, epg_conflict=False,
+                )
 
     # Reuse Dispatcharr's native active EPG catalog and exact-name index.
     # Optional display-name aliases are read when supplied by the host.
@@ -337,32 +412,39 @@ def _read_snapshot(config):
     }
     epg_name_ids = {}
     ambiguous_epg_names = set()
-    native_name_index = getattr(epg_matching, "build_epg_name_matching_indexes", None)
-    if native_name_index:
-        exact_names, _ambiguous_normalized = native_name_index(catalog)
-        # Native index values are either an EPG row or None for collisions.
-        for name, row in exact_names.items():
-            epg_name_ids[name] = row["id"] if row else None
-        ambiguous_epg_names.update(
-            name for name, row in exact_names.items() if row is None
+    if config.grouping_mode == "epg_identity_name":
+        epg_name_ids, ambiguous_epg_names, _name_identities = (
+            catalog_name_identity_index(
+                catalog,
+                {row["id"]: row_identity.get(id(row)) for row in catalog},
+            )
         )
     else:
-        # Official 0.34.1 indexes primary names only. Collapse duplicate EPG
-        # rows sharing a TVG-ID to the catalog's preferred (priority) row.
-        candidates = {}
-        for row in catalog:
-            name = row.get("name")
-            if not isinstance(name, str) or not name.strip():
-                continue
-            key = name.strip().casefold()
-            identity = ("tvg_id", row["tvg_id"]) if row.get("tvg_id") else ("id", row["id"])
-            candidates.setdefault(key, {}).setdefault(identity, row)
-        for key, identities in candidates.items():
-            if len(identities) == 1:
-                epg_name_ids[key] = next(iter(identities.values()))["id"]
-            else:
-                epg_name_ids[key] = None
-                ambiguous_epg_names.add(key)
+        native_name_index = getattr(epg_matching, "build_epg_name_matching_indexes", None)
+        if native_name_index:
+            exact_names, _ambiguous_normalized = native_name_index(catalog)
+            # Keep Dispatcharr's native name-based assignment behavior intact
+            # outside the opt-in EPG identity grouping mode.
+            for name, row in exact_names.items():
+                epg_name_ids[name] = row["id"] if row else None
+            ambiguous_epg_names.update(
+                name for name, row in exact_names.items() if row is None
+            )
+        else:
+            candidates = {}
+            for row in catalog:
+                name = row.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                key = name.strip().casefold()
+                identity = ("tvg_id", row["tvg_id"]) if row.get("tvg_id") else ("id", row["id"])
+                candidates.setdefault(key, {}).setdefault(identity, row)
+            for key, identities in candidates.items():
+                if len(identities) == 1:
+                    epg_name_ids[key] = next(iter(identities.values()))["id"]
+                else:
+                    epg_name_ids[key] = None
+                    ambiguous_epg_names.add(key)
 
     return Snapshot(
         streams=streams,
@@ -371,6 +453,10 @@ def _read_snapshot(config):
         channels=channels,
         links={channel_id: tuple(ids) for channel_id, ids in links.items()},
         epg_ids=epg_ids,
+        epg_identity_by_id=(
+            {row["id"]: row_identity.get(id(row)) for row in catalog}
+            if config.grouping_mode == "epg_identity_name" else {}
+        ),
         epg_name_ids=epg_name_ids,
         ambiguous_epg_names=frozenset(ambiguous_epg_names),
         fusion_blockers=_fusion_blockers(Channel, tuple(channels)),
@@ -381,16 +467,19 @@ def _read_snapshot(config):
 def _schedule_identity_candidates(
     config, rules, group_ids, streams, channel_rows, catalog, epg_by_tvg_id,
 ):
-    """Collect assigned EPG IDs within mapping targets, independent of names."""
+    """Collect assigned EPG IDs within configured source and target groups."""
 
     epg_tvg_by_id = {
         row["id"]: (row.get("tvg_id") or "").strip().casefold()
         for row in catalog
     }
     channel_group_ids = {
-        group_ids.get(rule.target or rule.groups[0][1])
+        group_ids.get(group_name)
         for rule in rules
-        if rule.groups
+        for group_name in (
+            ([rule.target] if rule.target else [])
+            + [group_name for _account, group_name in rule.groups]
+        )
     }
     candidates = set()
 
@@ -413,7 +502,7 @@ def _schedule_identity_candidates(
     # All configured mapping targets share one EPG identity scope. The
     # comparator's sparse fingerprint index keeps this global candidate set
     # efficient without using a destination group as an identity boundary.
-    return (candidates,) if len(candidates) > 1 else ()
+    return (tuple(sorted(candidates)),) if len(candidates) > 1 else ()
 
 
 def _profile_memberships(channel_ids):
@@ -583,16 +672,20 @@ def _validate_merge(action, ownership_state):
         if is_schedule_identity(action.epg_identity)
         else set()
     )
-    if identity_tvg_ids and not _revalidate_schedule_identity(action.epg_identity, catalog):
+    if identity_tvg_ids and not _revalidate_schedule_identity(action, catalog):
         raise RuntimeError("fusion aborted: schedule equivalence evidence changed or expired")
+    if identity_tvg_ids:
+        identities = dict(identities)
+        for row in catalog:
+            if valid_tvg_id(row.get("tvg_id")) in identity_tvg_ids:
+                identities[row["id"]] = action.epg_identity
+    _name_ids, _ambiguous_names, name_identity_index = catalog_name_identity_index(
+        catalog, identities,
+    )
 
     def channel_identity(channel):
         assigned = identities.get(channel.epg_data_id)
         assigned_row = epg_rows_by_id.get(channel.epg_data_id)
-        assigned_tvg = (
-            (assigned_row.get("tvg_id") or "").strip().casefold()
-            if assigned_row else ""
-        )
         tvg_id = (channel.tvg_id or "").strip().casefold()
         candidates = {
             identities.get(row["id"])
@@ -601,33 +694,48 @@ def _validate_merge(action, ownership_state):
         }
         if channel.epg_data_id is not None and assigned is None:
             return None, True, None, None
-        by_tvg = next(iter(candidates)) if candidates else None
-        if identity_tvg_ids:
-            # Compare resolved identities. A raw channel TVG-ID outside this
-            # proven equivalence set is unknown unless it resolves to a
-            # different catalog identity; string inequality alone is not a
-            # contradiction (many channels carry provider-specific IDs).
-            if assigned_tvg in identity_tvg_ids:
-                assigned = action.epg_identity
-            if tvg_id in identity_tvg_ids:
-                by_tvg = action.epg_identity
-        # A valid assigned EPG identity outranks the channel's original TVG-ID.
-        # The snapshot has already resolved schedule-equivalent assignments;
-        # map those members to the planned identity before comparing.
-        if assigned is not None:
-            return assigned, False, by_tvg, assigned
-        if tvg_id and len(candidates) > 1:
-            return None, True, None, None
-        return by_tvg, False, by_tvg, None
+        name_key = (channel.name or "").strip().casefold()
+        name_candidates = name_identity_index.get(name_key, frozenset())
+        by_tvg, status = resolve_epg_evidence(
+            assigned=assigned,
+            tvg=candidates,
+            name=name_candidates,
+        )
+        return by_tvg, status == "conflict", by_tvg, assigned
 
     links_by_channel = {}
     for channel_id, stream_id in ChannelStream.objects.select_for_update().filter(
         channel_id__in=(survivor.pk, redundant.pk)
     ).values_list("channel_id", "stream_id"):
         links_by_channel.setdefault(channel_id, set()).add(stream_id)
+    linked_streams = _live_stream_identities(
+        {stream_id for values in links_by_channel.values() for stream_id in values},
+        catalog, action.epg_identity,
+    )
     for channel in (survivor, redundant):
         identity, conflict, tvg_identity, assigned_identity = channel_identity(channel)
-        if conflict or identity != action.epg_identity:
+        linked = {
+            linked_streams.get(stream_id)
+            for stream_id in links_by_channel.get(channel.pk, set())
+            if linked_streams.get(stream_id) is not None
+        }
+        if identity is None and not conflict:
+            if len(linked) == 1:
+                identity = next(iter(linked))
+            elif len(linked) > 1:
+                conflict = True
+        linked_known = {
+            linked_streams.get(stream_id)
+            for stream_id in links_by_channel.get(channel.pk, set())
+            if linked_streams.get(stream_id) is not None
+        }
+        if (
+            conflict or identity != action.epg_identity
+            or (
+                channel.epg_data_id is None
+                and any(value != action.epg_identity for value in linked_known)
+            )
+        ):
             raise RuntimeError(
                 "fusion aborted: EPG identity is missing, ambiguous, inconsistent or not proven equivalent"
             )
@@ -691,15 +799,26 @@ def _validate_rehome(action, ownership_state):
     catalog, _index = epg_matching.build_epg_matching_catalog()
     rows_by_id = {row["id"]: row for row in catalog}
     identities = _epg_catalog_row_identities(catalog)
+    if is_schedule_identity(action.epg_identity):
+        members = set(action.epg_identity[1])
+        identities = dict(identities)
+        for row in catalog:
+            if valid_tvg_id(row.get("tvg_id")) in members:
+                identities[row["id"]] = action.epg_identity
+    _name_ids, _ambiguous_names, name_identity_index = catalog_name_identity_index(
+        catalog, identities,
+    )
     assigned = identities.get(channel.epg_data_id)
     assigned_row = rows_by_id.get(channel.epg_data_id)
     assigned_tvg = valid_tvg_id(assigned_row.get("tvg_id")) if assigned_row else None
     channel_tvg = valid_tvg_id(channel.tvg_id)
     if is_schedule_identity(action.epg_identity):
-        if not _revalidate_schedule_identity(action.epg_identity, catalog):
+        if not _revalidate_schedule_identity(action, catalog):
             raise RuntimeError("channel move aborted: schedule equivalence changed or expired")
         members = set(action.epg_identity[1])
-        if assigned_tvg in members or channel_tvg in members:
+        if assigned is not None:
+            resolved = action.epg_identity if assigned_tvg in members else assigned
+        elif channel_tvg in members:
             resolved = action.epg_identity
         else:
             resolved = assigned
@@ -709,17 +828,35 @@ def _validate_rehome(action, ownership_state):
             for row in catalog
             if channel_tvg and valid_tvg_id(row.get("tvg_id")) == channel_tvg
         }
-        resolved = assigned if assigned is not None else (
-            next(iter(candidates)) if len(candidates) == 1 else None
+        resolved, status = resolve_epg_evidence(
+            assigned=assigned,
+            tvg=candidates,
+            name=name_identity_index.get(
+                (channel.name or "").strip().casefold(), frozenset(),
+            ),
         )
-    if resolved != action.epg_identity:
-        raise RuntimeError("channel move aborted: EPG identity changed or is no longer proven")
-
+        if status == "conflict":
+            raise RuntimeError("channel move aborted: EPG identity is ambiguous or contradictory")
     stream_ids = set(ChannelStream.objects.select_for_update().filter(
         channel=channel,
     ).values_list("stream_id", flat=True))
+    linked_streams = _live_stream_identities(stream_ids, catalog, action.epg_identity)
     if not stream_ids or not stream_ids.issubset(action.stream_ids):
         raise RuntimeError("channel move aborted: stream associations changed after planning")
+    if resolved is None:
+        linked = {
+            linked_streams.get(stream_id) for stream_id in stream_ids
+            if linked_streams.get(stream_id) is not None
+        }
+        if len(linked) == 1:
+            resolved = next(iter(linked))
+    if resolved != action.epg_identity:
+        raise RuntimeError("channel move aborted: EPG identity changed or is no longer proven")
+    if channel.epg_data_id is None and any(
+        linked_streams.get(stream_id) not in (None, action.epg_identity)
+        for stream_id in stream_ids
+    ):
+        raise RuntimeError("channel move aborted: linked stream EPG identity is contradictory")
     if "channel_number" in action.fields and Channel.objects.select_for_update().filter(
         channel_number=action.fields["channel_number"],
     ).exclude(pk=channel.pk).exists():
@@ -727,17 +864,77 @@ def _validate_rehome(action, ownership_state):
 
 
 def _epg_catalog_row_identities(catalog):
-    return {
-        row["id"]: (
-            ("tvg_id", valid_tvg_id(row.get("tvg_id")))
-            if valid_tvg_id(row.get("tvg_id"))
-            else ("id", row["id"])
-        )
-        for row in catalog
+    return catalog_row_identities(catalog)
+
+
+def _live_stream_identities(stream_ids, catalog, identity):
+    """Resolve live stream TVG IDs with the same proven class used by planning."""
+    from apps.channels.models import Channel, ChannelStream, Stream
+
+    members = set(identity[1]) if is_schedule_identity(identity) else set()
+    rows_by_tvg = {}
+    catalog_identities = catalog_row_identities(catalog)
+    if members:
+        catalog_identities = dict(catalog_identities)
+        for row in catalog:
+            if valid_tvg_id(row.get("tvg_id")) in members:
+                catalog_identities[row["id"]] = identity
+    _name_ids, _ambiguous_names, rows_by_name = catalog_name_identity_index(
+        catalog, catalog_identities,
+    )
+    assigned_by_stream = {}
+    associations = list(ChannelStream.objects.select_for_update().filter(
+        stream_id__in=stream_ids,
+    ).values_list("stream_id", "channel_id")) if identity is not None else []
+    owners = {
+        channel_id: epg_data_id
+        for channel_id, epg_data_id in Channel.objects.select_for_update().filter(
+            pk__in={channel_id for _stream_id, channel_id in associations},
+        ).values_list("pk", "epg_data_id")
     }
+    for stream_id, channel_id in associations:
+        epg_data_id = owners.get(channel_id)
+        assigned = catalog_identities.get(epg_data_id)
+        if assigned is not None and is_schedule_identity(identity):
+            assigned_row = next((row for row in catalog if row["id"] == epg_data_id), None)
+            assigned_tvg = valid_tvg_id(assigned_row.get("tvg_id")) if assigned_row else None
+            if assigned_tvg in members:
+                assigned = identity
+        if assigned is not None:
+            assigned_by_stream.setdefault(stream_id, set()).add(assigned)
+    for row in catalog:
+        tvg_id = valid_tvg_id(row.get("tvg_id"))
+        if tvg_id:
+            rows_by_tvg.setdefault(tvg_id, set()).add(catalog_identities[row["id"]])
+    output = {}
+    for stream_id, raw_tvg_id, stream_name in Stream.objects.select_for_update().filter(
+        pk__in=stream_ids,
+    ).values_list(
+        "pk", "tvg_id", "name",
+    ):
+        tvg_id = valid_tvg_id(raw_tvg_id)
+        owner_assignments = assigned_by_stream.get(stream_id, set())
+        if len(owner_assignments) > 1:
+            output[stream_id] = ("epg_conflict",)
+            continue
+        resolved, state = resolve_epg_evidence(
+            assigned=next(iter(owner_assignments)) if owner_assignments else None,
+            tvg=rows_by_tvg.get(tvg_id, set()) if tvg_id else (),
+            name=(
+                rows_by_name.get((stream_name or "").strip().casefold(), frozenset())
+                if identity is not None and not tvg_id else ()
+            ),
+        )
+        output[stream_id] = (
+            resolved if state == "known"
+            else ("epg_conflict",) if state == "conflict"
+            else None
+        )
+    return output
 
 
-def _revalidate_schedule_identity(identity, catalog):
+def _revalidate_schedule_identity(action, catalog):
+    identity = action.epg_identity
     if not is_schedule_identity(identity):
         return False
     from .epg_equivalence import compare_tvg_id_pairs
@@ -752,6 +949,7 @@ def _revalidate_schedule_identity(identity, catalog):
         return False
     resolved = compare_tvg_id_pairs(
         (tvg_ids,), catalog_by_tvg, datetime.now(dt_timezone.utc),
+        getattr(action, "authorized_equivalence_sources", ()),
     )
     return bool(tvg_ids) and all(resolved.get(tvg_id) == identity for tvg_id in tvg_ids)
 
@@ -948,6 +1146,20 @@ class Plugin:
                 {"value": "name", "label": "Normalized name"},
                 {"value": "epg_identity_name", "label": "EPG identity + name"},
             ],
+        },
+        {
+            "id": "authorized_equivalence_sources",
+            "label": "Authorized XMLTV equivalence sources",
+            "type": "text",
+            "default": "",
+            "placeholder": "# source-id:origin-sha256",
+            "help_text": (
+                "Optional grants for dispatcharr-equivalent-ids-v1 declarations. "
+                "One source-id:origin-sha256 per line; empty by default. "
+                "The origin digest is SHA-256 of source_type, NUL, and the trimmed "
+                "EPG source URL. The numeric EPG source ID prevents a replacement "
+                "source from inheriting the grant."
+            ),
         },
         {
             "id": "extra_tokens",
