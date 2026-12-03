@@ -496,6 +496,10 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                 pool.claimed_channel_ids.update(
                     c.id for c in linked if c.uuid in all_owned_uuids
                 )
+            elif linked and config.grouping_mode == "epg_identity_name" and config.allow_cross_group_merging:
+                # The consolidated entry owns each linked source channel for
+                # this run; preserve its ownership until fusion is planned.
+                pool.claimed_channel_ids.update(c.id for c in linked)
             if linked and config.grouping_mode == "epg_identity_name" and not config.allow_cross_group_merging:
                 # If this rule already owns the linked survivor, it represents
                 # a prior cross-group consolidation. Preserve the alias below
@@ -739,7 +743,8 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             entry = pool.entries[key]
             expected = {stream.id for stream in entry.streams}
             stream_identities = {
-                stream.id: stream.epg_identity for stream in entry.streams
+                stream.id: stream.epg_identity or entry.epg_identity
+                for stream in entry.streams
             }
             mismatches = []
             for stream in entry.streams:
@@ -847,7 +852,8 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             entry = pool.entries[key]
             expected_stream_ids = tuple(stream.id for stream in entry.streams)
             stream_identities = {
-                stream.id: stream.epg_identity for stream in entry.streams
+                stream.id: stream.epg_identity or entry.epg_identity
+                for stream in entry.streams
             }
             if key in pool.blocked_keys:
                 continue
@@ -855,6 +861,109 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             if assigned_channel is not None and assigned_channel.id in write_blocked:
                 continue
             if not entry.epg_identity:
+                if config.allow_cross_group_merging and not entry.epg_conflict:
+                    linked_ids = channels_linking(expected_stream_ids)
+                    candidates = [
+                        channels_by_id[channel_id]
+                        for channel_id in linked_ids
+                        if channels_by_id[channel_id].group_id in eligible_group_ids
+                    ]
+                    if len(candidates) < 2:
+                        continue
+                    identities = {
+                        channel.epg_identity or channel.epg_tvg_identity
+                        for channel in candidates
+                        if channel.epg_identity or channel.epg_tvg_identity
+                    }
+                    reason = None
+                    if any(channel.epg_conflict for channel in candidates) or len(identities) > 1:
+                        reason = "channel EPG identities are contradictory or ambiguous"
+                    elif any(channel.uuid not in all_owned_uuids for channel in candidates):
+                        reason = "channel is not tracked as AutoMap-owned in this mapping plan"
+                    elif any(
+                        not set(snapshot.links.get(channel.id, ())).issubset(expected_stream_ids)
+                        for channel in candidates
+                    ):
+                        reason = "channel has streams outside this cross-group name plan"
+                    if reason:
+                        pool.blocked_keys.add(key)
+                        for channel in candidates:
+                            pool.claimed_channel_ids.add(channel.id)
+                            if channel.uuid in all_owned_uuids:
+                                protected.add(channel.id)
+                            write_blocked.add(channel.id)
+                            warnings.append(_fusion_message(
+                                "BLOCKED", entry, channel, None, snapshot, reason,
+                            ))
+                        continue
+
+                    candidates.sort(key=lambda channel: (
+                        channel.group_id != target_id,
+                        channel.number is None,
+                        channel.number or 0,
+                        channel.id,
+                    ))
+                    survivor = candidates[0]
+                    blockers_by_id = snapshot.fusion_blockers
+                    survivor_profiles = snapshot.profile_memberships.get(survivor.id, {})
+                    blocked_candidates = []
+                    for redundant in candidates[1:]:
+                        reasons = list(blockers_by_id.get(redundant.id, ()))
+                        redundant_links = set(snapshot.links.get(redundant.id, ()))
+                        if not redundant_links.issubset(expected_stream_ids):
+                            reasons.append("has stream associations outside this name plan")
+                        redundant_profiles = snapshot.profile_memberships.get(redundant.id, {})
+                        if any(
+                            survivor_profiles[profile_id] != enabled
+                            for profile_id, enabled in redundant_profiles.items()
+                            if profile_id in survivor_profiles
+                        ):
+                            reasons.append("profile membership states conflict")
+                        if reasons:
+                            blocked_candidates.append((redundant, "; ".join(reasons)))
+
+                    if blocked_candidates:
+                        pool.blocked_keys.add(key)
+                        for channel in candidates:
+                            pool.claimed_channel_ids.add(channel.id)
+                            if channel.uuid in all_owned_uuids:
+                                protected.add(channel.id)
+                            write_blocked.add(channel.id)
+                        for redundant, blocker in blocked_candidates:
+                            warnings.append(_fusion_message(
+                                "BLOCKED", entry, redundant, survivor, snapshot, blocker,
+                            ))
+                        continue
+
+                    pool.channels[key] = survivor
+                    merge_identity = next(iter(identities), None)
+                    pending = [MergeChannels(
+                        pool_id=pool.pool_id,
+                        entry_key=key,
+                        epg_identity=merge_identity,
+                        survivor_id=survivor.id,
+                        survivor_uuid=survivor.uuid,
+                        survivor_number=survivor.number,
+                        redundant_id=redundant.id,
+                        redundant_uuid=redundant.uuid,
+                        redundant_number=redundant.number,
+                        group_id=target_id,
+                        stream_ids=expected_stream_ids,
+                        owner_pool_ids=tuple(
+                            owner_pool_id
+                            for owner_pool_id, owned in owners_by_pool.items()
+                            if survivor.uuid in owned or redundant.uuid in owned
+                        ),
+                        survivor_number_after=pool.numbers.get(key, survivor.number),
+                        allowed_group_ids=tuple(sorted(eligible_group_ids)),
+                        survivor_expected_group_id=survivor.group_id,
+                        redundant_expected_group_id=redundant.group_id,
+                    ) for redundant in candidates[1:]]
+                    fusions.extend(pending)
+                    protected.update(action.redundant_id for action in pending)
+                    if pending:
+                        protected.add(survivor.id)
+                    continue
                 if not entry.epg_conflict:
                     # Without a unique EPG identity, old tracked groups can no
                     # longer be safely consolidated. Keep same-name mappings
@@ -910,7 +1019,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                             write_blocked.add(channel.id)
                     elif (
                         channel.group_id != target_id
-                        and set(snapshot.links.get(channel.id, ())) - expected
+                        and set(snapshot.links.get(channel.id, ())) - set(expected_stream_ids)
                     ):
                         reason = "channel has streams outside this cross-group identity plan"
                         pool.blocked_keys.add(key)
@@ -1186,6 +1295,8 @@ def _plan_actions(
 
         for key in pool.active:
             entry = pool.entries[key]
+            if key in pool.blocked_keys:
+                continue
             channel = pool.channels.get(key)
             if channel is None:
                 continue

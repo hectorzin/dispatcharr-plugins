@@ -284,6 +284,98 @@ class GroupingModeTests(unittest.TestCase):
         if updates:
             self.assertEqual(set(updates[0].stream_ids), {1, 2, 3, 4})
 
+    def test_existing_owned_name_grouped_channels_plan_atomic_cross_group_fusions(self):
+        config, errors, _warnings = load_config({
+            "rules": "EPG_A = 100\nEPG_B = 200\nNAME_A = 300\nNAME_B = 400\nOTHER = 500",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        identity = ("schedule_equivalent", ("epg-a", "epg-b"))
+        streams = {
+            (None, "EPG_A"): (StreamInfo(1, "Channel Alpha", "epg-a", epg_identity=identity),),
+            (None, "EPG_B"): (StreamInfo(2, "Channel Beta", "epg-b", epg_identity=identity),),
+            (None, "NAME_A"): (StreamInfo(3, "Channel Alpha FULL HD"),),
+            (None, "NAME_B"): (StreamInfo(4, "Channel Beta FULL HD"),),
+            (None, "OTHER"): (StreamInfo(5, "Unrelated Channel"),),
+        }
+        channels = {
+            1: ChannelInfo(1, "uuid-1", "Channel Alpha", 100, 10, epg_data_id=11, epg_identity=identity),
+            2: ChannelInfo(2, "uuid-2", "Channel Beta", 200, 20, epg_data_id=12, epg_identity=identity),
+            3: ChannelInfo(3, "uuid-3", "Channel Alpha", 300, 30),
+            4: ChannelInfo(4, "uuid-4", "Channel Beta", 400, 40),
+        }
+        state = MappingState()
+        for rule, channel_id in zip(config.rules[:4], range(1, 5)):
+            state = state.remember(rule.pool_id, f"old-{channel_id}", f"uuid-{channel_id}")
+        result = plan(config, Snapshot(
+            streams=streams,
+            group_ids={"EPG_A": 10, "EPG_B": 20, "NAME_A": 30, "NAME_B": 40, "OTHER": 50},
+            channels=channels,
+            links={1: (1,), 2: (2,), 3: (3,), 4: (4,)},
+        ), state, datetime.now(timezone.utc))
+        merges = [action for action in result.actions if isinstance(action, MergeChannels)]
+        self.assertEqual({action.redundant_id for action in merges}, {2, 3, 4})
+        self.assertEqual({action.survivor_id for action in merges}, {1})
+        self.assertTrue(all(set(action.stream_ids) == {1, 2, 3, 4} for action in merges))
+        self.assertTrue(all(action.group_id == 10 for action in merges))
+        self.assertFalse(any(warning.startswith("fusion BLOCKED:") for warning in result.warnings))
+        self.assertFalse(any(isinstance(action, DeleteChannel) for action in result.actions))
+
+    def test_existing_owned_no_epg_name_matches_are_fused_not_marked_orphans(self):
+        config, errors, _warnings = load_config({
+            "rules": "BASE_A = 100\nBASE_B = 200\nHD_A = 300\nHD_B = 400",
+            "grouping_mode": "epg_identity_name",
+            "allow_cross_group_merging": True,
+        }, set())
+        self.assertFalse(errors)
+        streams = {
+            (None, "BASE_A"): (StreamInfo(11, "M+ Acción 2"),),
+            (None, "BASE_B"): (StreamInfo(12, "M+ Drama 2"),),
+            (None, "HD_A"): (StreamInfo(13, "M+ ACCION 2 FULL HD"),),
+            (None, "HD_B"): (StreamInfo(14, "M+ DRAMA 2 FULL HD"),),
+        }
+        channels = {
+            10: ChannelInfo(10, "uuid-a", "M+ Acción 2", 100, 10),
+            20: ChannelInfo(20, "uuid-b", "M+ Drama 2", 200, 20),
+            30: ChannelInfo(30, "uuid-c", "M+ ACCION 2 FULL", 300, 30),
+            40: ChannelInfo(40, "uuid-d", "M+ DRAMA 2 FULL", 400, 40),
+        }
+        state = MappingState()
+        for rule, channel, key in zip(config.rules, (10, 20, 30, 40), ("a", "b", "c", "d")):
+            state = state.remember(rule.pool_id, f"old-{key}", f"uuid-{key}")
+        result = plan(config, Snapshot(
+            streams=streams,
+            group_ids={"BASE_A": 10, "BASE_B": 20, "HD_A": 30, "HD_B": 40},
+            channels=channels,
+            links={10: (11,), 20: (12,), 30: (13,), 40: (14,)},
+        ), state, datetime.now(timezone.utc))
+        merges = [action for action in result.actions if isinstance(action, MergeChannels)]
+        self.assertEqual({action.redundant_id for action in merges}, {30, 40})
+        self.assertEqual({action.survivor_id for action in merges}, {10, 20})
+        self.assertEqual(
+            {action.redundant_id: set(action.stream_ids) for action in merges},
+            {30: {11, 13}, 40: {12, 14}},
+        )
+        self.assertEqual(
+            {action.redundant_id: action.group_id for action in merges},
+            {30: 10, 40: 20},
+        )
+        self.assertFalse(any(isinstance(action, DeleteChannel) for action in result.actions))
+        self.assertFalse(any("gone from provider" in warning for warning in result.warnings))
+        second = plan(config, Snapshot(
+            streams=streams,
+            group_ids={"BASE_A": 10, "BASE_B": 20, "HD_A": 30, "HD_B": 40},
+            channels={
+                10: channels[10],
+                20: channels[20],
+            },
+            links={10: (11, 13), 20: (12, 14)},
+        ), result.state, datetime.now(timezone.utc))
+        self.assertFalse(any(isinstance(action, MergeChannels) for action in second.actions))
+        self.assertFalse(any(isinstance(action, DeleteChannel) for action in second.actions))
+        self.assertFalse(any(isinstance(action, CreateChannel) for action in second.actions))
+
     def test_epg_merge_with_multiple_names_and_unidentified_matches_is_stable(self):
         config, errors, _warnings = load_config({
             "rules": "EPG_A = 100\nEPG_B = 200\nNAME_A = 300\nNAME_B = 400",
