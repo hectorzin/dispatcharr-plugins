@@ -692,79 +692,77 @@ def _validate_rehome(action, ownership_state, config=None):
     if str(channel.uuid) not in owned:
         raise RuntimeError("channel move aborted: channel is not tracked as AutoMap-owned")
 
-    from apps.channels import epg_matching
-    catalog, _index = epg_matching.build_epg_matching_catalog()
-    rows_by_id = {row["id"]: row for row in catalog}
-    identities = _epg_catalog_row_identities(catalog)
-    assigned = identities.get(channel.epg_data_id)
-    assigned_row = rows_by_id.get(channel.epg_data_id)
-    assigned_tvg = valid_tvg_id(assigned_row.get("tvg_id")) if assigned_row else None
-    channel_tvg = valid_tvg_id(channel.tvg_id)
+    if config is None:
+        raise RuntimeError("channel move aborted: cannot revalidate stream identity without mapping config")
+    from .names import (
+        StreamInfo, _epg_identity_name_key, build_channel_entries,
+        clean_display_name,
+    )
+
+    current_snapshot = _read_snapshot(config)
+    streams_by_id = {
+        stream.id: stream
+        for pool_streams in current_snapshot.streams.values()
+        for stream in pool_streams
+    }
+    current_streams = [streams_by_id.get(stream_id) for stream_id in action.stream_ids]
+    entries = (
+        build_channel_entries(tuple(current_streams), config)
+        if all(stream is not None for stream in current_streams)
+        else ()
+    )
+    channel_info = current_snapshot.channels.get(channel.pk)
+    if (
+        channel_info is None
+        or channel_info.epg_conflict
+        or len(entries) != 1
+        or entries[0].epg_conflict
+    ):
+        resolved = {
+            "channel_identity": (
+                channel_info.epg_identity if channel_info else None,
+                channel_info.epg_tvg_identity if channel_info else None,
+                channel_info.epg_conflict if channel_info else None,
+            ),
+            "stream_identities": tuple(
+                (entry.epg_identity, entry.epg_conflict) for entry in entries
+            ),
+        }
+    else:
+        resolved = entries[0].epg_identity
+        if action.normalized_name_key:
+            name_evidence_valid = action.normalized_name_key in entries[0].name_keys
+            actual_name_key = _epg_identity_name_key(
+                StreamInfo(-1, channel.name or ""),
+                clean_display_name(channel.name or "", config.token_re), config,
+            )
+            # Older channels can retain the FULL token left behind when their
+            # original stream label ended in FULL HD. Accept that spelling
+            # only when the current stream evidence contains the paired marker.
+            if (
+                actual_name_key != action.normalized_name_key
+                and (channel.name or "").rstrip().casefold().endswith(" full")
+                and any(stream.name.rstrip().casefold().endswith(" full hd")
+                        for stream in current_streams)
+            ):
+                legacy_name = (channel.name or "").rstrip()[:-5].rstrip()
+                actual_name_key = _epg_identity_name_key(
+                    StreamInfo(-1, legacy_name),
+                    clean_display_name(legacy_name, config.token_re), config,
+                )
+            if not name_evidence_valid or actual_name_key != action.normalized_name_key:
+                raise RuntimeError("channel move aborted: normalized name evidence changed")
     if is_schedule_identity(action.epg_identity):
+        from apps.channels import epg_matching
+        catalog, _index = epg_matching.build_epg_matching_catalog()
         if not _revalidate_schedule_identity(action.epg_identity, catalog):
             raise RuntimeError("channel move aborted: schedule equivalence changed or expired")
-        members = set(action.epg_identity[1])
-        if assigned_tvg in members or channel_tvg in members:
-            resolved = action.epg_identity
-        else:
-            resolved = assigned
-    elif action.normalized_name_key and action.epg_identity is None:
-        if config is None:
-            raise RuntimeError("channel move aborted: cannot revalidate normalized name without mapping config")
-        from .names import (
-            StreamInfo, _epg_identity_name_key, build_channel_entries,
-            clean_display_name,
-        )
-
-        current_snapshot = _read_snapshot(config)
-        streams_by_id = {
-            stream.id: stream
-            for pool_streams in current_snapshot.streams.values()
-            for stream in pool_streams
-        }
-        current_streams = [streams_by_id.get(stream_id) for stream_id in action.stream_ids]
-        if any(stream is None for stream in current_streams):
-            raise RuntimeError("channel move aborted: stream identity evidence changed")
-        entries = build_channel_entries(tuple(current_streams), config)
-        if (
-            len(entries) != 1
-            or entries[0].epg_conflict
-            or entries[0].epg_identity is not None
-            or action.normalized_name_key not in entries[0].name_keys
-        ):
-            raise RuntimeError("channel move aborted: stream EPG identity or normalized name evidence changed")
-        actual_name_key = _epg_identity_name_key(
-            StreamInfo(-1, channel.name or ""),
-            clean_display_name(channel.name or "", config.token_re), config,
-        )
-        # Older channels can retain the FULL token left behind when their
-        # original stream label ended in FULL HD. Accept that legacy spelling
-        # only when the current stream evidence contains the paired marker.
-        if (
-            actual_name_key != action.normalized_name_key
-            and (channel.name or "").rstrip().casefold().endswith(" full")
-            and any(stream.name.rstrip().casefold().endswith(" full hd")
-                    for stream in current_streams)
-        ):
-            legacy_name = (channel.name or "").rstrip()[:-5].rstrip()
-            actual_name_key = _epg_identity_name_key(
-                StreamInfo(-1, legacy_name),
-                clean_display_name(legacy_name, config.token_re), config,
-            )
-        if actual_name_key != action.normalized_name_key:
-            raise RuntimeError("channel move aborted: normalized name evidence changed")
-        resolved = action.epg_identity
-    else:
-        candidates = {
-            identities.get(row["id"])
-            for row in catalog
-            if channel_tvg and valid_tvg_id(row.get("tvg_id")) == channel_tvg
-        }
-        resolved = assigned if assigned is not None else (
-            next(iter(candidates)) if len(candidates) == 1 else None
-        )
     if resolved != action.epg_identity:
-        raise RuntimeError("channel move aborted: EPG identity changed or is no longer proven")
+        raise RuntimeError(
+            "channel move aborted: EPG identity changed or is no longer proven "
+            f"(channel id={channel.pk}, name={channel.name!r}, "
+            f"expected identity={action.epg_identity!r}, resolved identity={resolved!r})"
+        )
 
     stream_ids = set(ChannelStream.objects.select_for_update().filter(
         channel=channel,

@@ -569,6 +569,110 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                     self.assertEqual(second_run["status"], "success", second_run)
                     self.assertIn("0 updated", second_run["message"])
 
+    def test_existing_unassigned_channel_rehome_uses_new_priority_stream_epg_identity(self):
+        from automap_channelarr.names import build_channel_entries
+        from automap_channelarr.planner import UpdateChannel, plan
+
+        cases = (
+            {
+                "label": "WARNERTV FULL",
+                "old_names": ("WARNERTV FULL HD", "WARNERTV HD"),
+                "new_names": ("Warner TV", "Warner TV 2"),
+                "epgs": (("cima.es.warnertv", "Warner TV"),),
+                "new_tvg_ids": ("cima.es.warnertv",),
+            },
+            {
+                "label": "FDF FULL",
+                "old_names": ("FDF FULL HD", "FDF HD"),
+                "new_names": ("FDF", "FDF"),
+                "epgs": (("cima.es.fdf", "FDF"), ("factoriaficcion.es", "FDF")),
+                "new_tvg_ids": ("cima.es.fdf", "factoriaficcion.es"),
+                "matching_schedules": True,
+            },
+            {
+                "label": "CANAL ODISEA FULL",
+                "old_names": ("CANAL ODISEA FULL HD", "CANAL ODISEA HD"),
+                "new_names": ("Canal Odisea", "Canal Odisea"),
+                "epgs": (("cima.es.odisea", "Canal Odisea"),),
+                "new_tvg_ids": ("cima.es.odisea",),
+            },
+        )
+        for case_index, case in enumerate(cases):
+            with self.subTest(channel=case["label"]):
+                target = ChannelGroup.objects.create(name=f"Priority {case_index} SERIES")
+                source = ChannelGroup.objects.create(name="{} 4K".format(case["label"]))
+                epgs = [self._epg(tvg_id, name) for tvg_id, name in case["epgs"]]
+                if case.get("matching_schedules"):
+                    for epg in epgs:
+                        self._programs(epg)
+                old_streams = [
+                    Stream.objects.create(
+                        name=case["old_names"][index % len(case["old_names"])],
+                        tvg_id=(None if index % 2 == 0 else "ext"),
+                        m3u_account=self.account, channel_group=source,
+                        url=f"http://example.invalid/unassigned/{case_index}/old/{index}",
+                    )
+                    for index in range(6)
+                ]
+                new_streams = []
+                for index in range(12):
+                    name = case["new_names"][index % len(case["new_names"])]
+                    tvg_id = case["new_tvg_ids"][index % len(case["new_tvg_ids"])]
+                    new_streams.append(Stream.objects.create(
+                        name=name, tvg_id=tvg_id, m3u_account=self.account,
+                        channel_group=target,
+                        url=f"http://example.invalid/unassigned/{case_index}/new/{index}",
+                    ))
+                channel = Channel.objects.create(
+                    channel_number=10117 + case_index,
+                    name=case["label"], tvg_id=None, epg_data=None,
+                    channel_group=source, user_level=0,
+                )
+                ChannelStream.objects.bulk_create([
+                    ChannelStream(channel=channel, stream=stream, order=index)
+                    for index, stream in enumerate(old_streams)
+                ])
+                settings = {
+                    "rules": f"{target.name} = {10000 + case_index * 100}\n"
+                             f"{source.name} = {11000 + case_index * 100}",
+                    "grouping_mode": "epg_identity_name",
+                    "allow_cross_group_merging": True,
+                    "orphan_grace_days": 0,
+                }
+                config, errors, _warnings = load_config(settings, {self.account.name})
+                self.assertFalse(errors)
+                snapshot = _read_snapshot(config)
+                old_entries = build_channel_entries(
+                    snapshot.streams[(None, source.name)], config,
+                )
+                self.assertEqual(len(old_entries), 1)
+                state = MappingState().remember(
+                    config.rules[1].pool_id, old_entries[0].key, str(channel.uuid),
+                )
+                planned = plan(config, snapshot, state, timezone.now())
+                moves = [action for action in planned.actions
+                         if isinstance(action, UpdateChannel)
+                         and action.channel_id == channel.pk
+                         and action.group_id == target.pk]
+                self.assertEqual(len(moves), 1, planned.warnings)
+                self.assertIsNotNone(moves[0].epg_identity)
+
+                with tempfile.TemporaryDirectory(prefix="automap-unassigned-rehome-") as data_dir:
+                    save_state(str(Path(data_dir) / "state.json"), state)
+                    result = Plugin().run("run_now", {}, {
+                        "logger": logging.getLogger(f"automap-unassigned-{case_index}"),
+                        "settings": settings, "data_dir": data_dir,
+                    })
+                self.assertEqual(result["status"], "success", result)
+                channel.refresh_from_db()
+                self.assertEqual(channel.channel_group_id, target.pk)
+                self.assertEqual(set(ChannelStream.objects.filter(
+                    channel=channel,
+                ).values_list("stream_id", flat=True)),
+                    {stream.pk for stream in old_streams + new_streams})
+                if case_index == 0:
+                    self.assertIsNotNone(channel.epg_data_id)
+
     def test_axn_full_hd_legacy_channel_rehomes_by_normalized_name(self):
         from automap_channelarr.names import build_channel_entries
 
