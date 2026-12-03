@@ -730,7 +730,7 @@ def _validate_rehome(action, ownership_state, config=None):
         }
     else:
         resolved = entries[0].epg_identity
-        if action.normalized_name_key:
+        if action.normalized_name_key and action.epg_identity is None:
             name_evidence_valid = action.normalized_name_key in entries[0].name_keys
             actual_name_key = _epg_identity_name_key(
                 StreamInfo(-1, channel.name or ""),
@@ -751,7 +751,12 @@ def _validate_rehome(action, ownership_state, config=None):
                     clean_display_name(legacy_name, config.token_re), config,
                 )
             if not name_evidence_valid or actual_name_key != action.normalized_name_key:
-                raise RuntimeError("channel move aborted: normalized name evidence changed")
+                raise RuntimeError(
+                    "channel move aborted: normalized name evidence changed "
+                    f"(channel id={channel.pk}, name={channel.name!r}, "
+                    f"expected key={action.normalized_name_key!r}, "
+                    f"resolved key={actual_name_key!r})"
+                )
     if is_schedule_identity(action.epg_identity):
         from apps.channels import epg_matching
         catalog, _index = epg_matching.build_epg_matching_catalog()

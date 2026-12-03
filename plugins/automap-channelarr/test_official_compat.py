@@ -673,6 +673,92 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
                 if case_index == 0:
                     self.assertIsNotNone(channel.epg_data_id)
 
+    def test_cross_group_rehome_with_different_names_and_same_epg_identity(self):
+        from automap_channelarr.names import build_channel_entries
+        target = ChannelGroup.objects.create(name="Priority identity-name")
+        source = ChannelGroup.objects.create(name="4K identity-name")
+        epg = self._epg("identity-name.same", "Guide identity")
+        old_stream = Stream.objects.create(
+            name="Old label HD", tvg_id=epg.tvg_id, m3u_account=self.account,
+            channel_group=source, url="http://example.invalid/identity-name/old",
+        )
+        new_stream = Stream.objects.create(
+            name="Completely different label", tvg_id=epg.tvg_id,
+            m3u_account=self.account, channel_group=target,
+            url="http://example.invalid/identity-name/new",
+        )
+        channel = Channel.objects.create(
+            channel_number=3998, name="Old label HD", tvg_id=epg.tvg_id,
+            epg_data=epg, channel_group=source, user_level=0,
+        )
+        ChannelStream.objects.create(channel=channel, stream=old_stream, order=0)
+        settings = {
+            "rules": f"{target.name} = 5998\n{source.name} = 3998",
+            "grouping_mode": "epg_identity_name", "allow_cross_group_merging": True,
+        }
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+        entry = build_channel_entries(snapshot.streams[(None, source.name)], config)[0]
+        state = MappingState().remember(config.rules[1].pool_id, entry.key, str(channel.uuid))
+        with tempfile.TemporaryDirectory(prefix="automap-rehome-epg-name-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-rehome-epg-name"),
+                "settings": settings, "data_dir": data_dir,
+            })
+        self.assertEqual(result["status"], "success", result)
+        channel.refresh_from_db()
+        self.assertEqual(channel.channel_group_id, target.pk)
+        self.assertEqual(set(ChannelStream.objects.filter(channel=channel).values_list(
+            "stream_id", flat=True,
+        )), {old_stream.pk, new_stream.pk})
+
+    def test_cross_group_rehome_with_different_names_and_equivalent_schedules(self):
+        from automap_channelarr.names import build_channel_entries
+        target = ChannelGroup.objects.create(name="Priority equivalent-name")
+        source = ChannelGroup.objects.create(name="4K equivalent-name")
+        first_epg = self._epg("equivalent-name.first", "Guide One")
+        second_epg = self._epg("equivalent-name.second", "Guide Two")
+        self._programs(first_epg)
+        self._programs(second_epg)
+        old_stream = Stream.objects.create(
+            name="Former service HD", tvg_id=first_epg.tvg_id,
+            m3u_account=self.account, channel_group=source,
+            url="http://example.invalid/equivalent-name/old",
+        )
+        new_stream = Stream.objects.create(
+            name="Different service entirely", tvg_id=second_epg.tvg_id,
+            m3u_account=self.account, channel_group=target,
+            url="http://example.invalid/equivalent-name/new",
+        )
+        channel = Channel.objects.create(
+            channel_number=3997, name="Former service HD", tvg_id=first_epg.tvg_id,
+            epg_data=first_epg, channel_group=source, user_level=0,
+        )
+        ChannelStream.objects.create(channel=channel, stream=old_stream, order=0)
+        settings = {
+            "rules": f"{target.name} = 5997\n{source.name} = 3997",
+            "grouping_mode": "epg_identity_name", "allow_cross_group_merging": True,
+        }
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+        entry = build_channel_entries(snapshot.streams[(None, source.name)], config)[0]
+        state = MappingState().remember(config.rules[1].pool_id, entry.key, str(channel.uuid))
+        with tempfile.TemporaryDirectory(prefix="automap-rehome-schedule-name-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-rehome-schedule-name"),
+                "settings": settings, "data_dir": data_dir,
+            })
+        self.assertEqual(result["status"], "success", result)
+        channel.refresh_from_db()
+        self.assertEqual(channel.channel_group_id, target.pk)
+        self.assertEqual(set(ChannelStream.objects.filter(channel=channel).values_list(
+            "stream_id", flat=True,
+        )), {old_stream.pk, new_stream.pk})
+
     def test_axn_full_hd_legacy_channel_rehomes_by_normalized_name(self):
         from automap_channelarr.names import build_channel_entries
 
