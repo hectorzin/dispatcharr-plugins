@@ -81,7 +81,113 @@ class ScheduleEquivalenceTests(unittest.TestCase):
         )
         self.assertEqual(result.result, UNKNOWN)
 
-    def test_eight_sparse_matches_across_more_than_eighteen_hours_are_not_dense(self):
+    def test_six_long_identical_blocks_covering_72_hours_are_equivalent(self):
+        start = self.now - timedelta(hours=18)
+        rows = [
+            {"start_time": start + timedelta(hours=12 * i),
+             "end_time": start + timedelta(hours=12 * (i + 1)),
+             "title": "M+ Deportes 2"}
+            for i in range(6)
+        ]
+        result = compare_schedules(rows, rows, self.now)
+        self.assertEqual(result.result, EQUIVALENT)
+        self.assertEqual(result.matched_programs, 6)
+        candidate_rows = [
+            {**row,
+             "start_time": row["start_time"] + timedelta(seconds=30),
+             "end_time": row["end_time"] + timedelta(seconds=30)}
+            for row in rows
+        ]
+        self.assertEqual(
+            _schedule_candidate_pairs((('arthur', 'mdeportes2.es'),),
+                                      {'arthur': rows, 'mdeportes2.es': candidate_rows}, self.now),
+            {('arthur', 'mdeportes2.es')},
+        )
+
+    def test_many_short_matches_cannot_replace_24_hours(self):
+        start = self.now - timedelta(hours=20)
+        rows = [
+            {"start_time": start + timedelta(hours=i),
+             "end_time": start + timedelta(hours=i, minutes=30),
+             "title": f"Short {i}"}
+            for i in range(20)
+        ]
+        self.assertEqual(compare_schedules(rows, rows, self.now).result, UNKNOWN)
+
+    def test_matching_schedule_with_holes_counts_only_effective_hours(self):
+        start = self.now - timedelta(hours=18)
+        rows = [
+            {"start_time": start + timedelta(hours=4 * i),
+             "end_time": start + timedelta(hours=4 * i + 2),
+             "title": f"Block {i}"}
+            for i in range(8)
+        ]
+        result = compare_schedules(rows, rows, self.now)
+        self.assertEqual(result.overlap_hours, 30)
+        self.assertEqual(result.result, UNKNOWN)
+
+    def test_identifying_duration_keeps_correct_titles_when_match_has_empty_interval(self):
+        start = self.now - timedelta(hours=18)
+        left = [
+            {"start_time": start, "end_time": start + timedelta(hours=12),
+             "title": "Sin emisión"},
+            {"start_time": start + timedelta(hours=12),
+             "end_time": start + timedelta(hours=24), "title": "Sin emisión"},
+            {"start_time": start + timedelta(hours=24),
+             "end_time": start + timedelta(hours=36), "title": "Identifying show"},
+        ]
+        right = [dict(row) for row in left]
+        # This second match precedes the identifying match but is clipped away
+        # by the common window, which previously shifted zip(intervals, matches).
+        left.insert(0, {"start_time": start - timedelta(hours=2),
+                        "end_time": start - timedelta(hours=1), "title": "Earlier"})
+        right.insert(0, {"start_time": start - timedelta(hours=2),
+                         "end_time": start - timedelta(hours=1), "title": "Earlier"})
+        result = compare_schedules(left, right, self.now)
+        self.assertEqual(result.result, UNKNOWN)
+
+    def test_conflicting_dense_schedules_can_be_different_under_24_matched_hours(self):
+        start = self.now - timedelta(hours=18)
+        left = [
+            {"start_time": start + timedelta(hours=6 * i),
+             "end_time": start + timedelta(hours=6 * (i + 1)),
+             "title": f"Left programme {i}"}
+            for i in range(6)
+        ]
+        right = [dict(row, title=f"Right programme {i}") for i, row in enumerate(left)]
+        result = compare_schedules(left, right, self.now)
+        self.assertEqual(result.result, DIFFERENT)
+        self.assertLess(result.coverage, 0.35)
+
+    def test_generic_titles_alone_do_not_prove_equivalence(self):
+        start = self.now - timedelta(hours=18)
+        rows = [
+            {"start_time": start + timedelta(hours=12 * i),
+             "end_time": start + timedelta(hours=12 * (i + 1)),
+             "title": title}
+            for i, title in enumerate(("Sin emisión", "Programa por determinar", "Sin emisión"))
+        ]
+        self.assertEqual(compare_schedules(rows, rows, self.now).result, UNKNOWN)
+
+    def test_generic_titles_do_not_create_candidate_pairs(self):
+        rows = [
+            {"start_time": self.now - timedelta(hours=12 * i),
+             "end_time": self.now - timedelta(hours=12 * (i - 1)),
+             "title": "Sin emisión"}
+            for i in range(1, 4)
+        ]
+        self.assertEqual(
+            _schedule_candidate_pairs((('first', 'second'),),
+                                      {'first': rows, 'second': rows}, self.now),
+            set(),
+        )
+
+    def test_short_contradictory_schedule_remains_unknown(self):
+        left = self.baseline[:4]
+        right = [dict(row, title="Other regional show") for row in left]
+        self.assertNotEqual(compare_schedules(left, right, self.now).result, EQUIVALENT)
+
+    def test_sparse_matches_across_more_than_24_hours_are_not_dense(self):
         start = self.now - timedelta(hours=18)
         sparse = [
             {
@@ -92,8 +198,8 @@ class ScheduleEquivalenceTests(unittest.TestCase):
             for index in range(8)
         ]
         result = compare_schedules(sparse, sparse, self.now)
-        self.assertGreaterEqual(result.overlap_hours, 18)
-        self.assertEqual(result.matched_programs, 8)
+        self.assertLess(result.overlap_hours, 24)
+        self.assertEqual(result.matched_programs, 0)
         self.assertEqual(result.result, UNKNOWN)
 
     def test_matching_fragment_cannot_hide_incomplete_schedule_coverage(self):

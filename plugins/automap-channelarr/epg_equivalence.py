@@ -38,14 +38,17 @@ START_TOLERANCE = timedelta(minutes=2)
 END_TOLERANCE = timedelta(minutes=4)
 EVIDENCE_LOOKBACK = timedelta(hours=18)
 EVIDENCE_LOOKAHEAD = timedelta(hours=54)
-MIN_OVERLAP = timedelta(hours=18)
-MIN_MATCHED_PROGRAMS = 8
+MIN_OVERLAP = timedelta(hours=24)
 MIN_MATCHED_DAYS = 2
 MIN_SCHEDULE_COVERAGE = 0.55
 MAX_XMLTV_FILE_FUTURE_SKEW = timedelta(minutes=2)
 
 _TITLE_PUNCTUATION = re.compile(r"[^\w\s]+", re.UNICODE)
 _WHITESPACE = re.compile(r"\s+")
+_GENERIC_TITLES = frozenset({
+    "sin emision", "programa por determinar", "sin determinar",
+    "no disponible", "desconocido", "unknown", "to be determined",
+})
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,10 @@ def normalize_program_title(title):
     return _WHITESPACE.sub(" ", value).strip()
 
 
+def _is_identifying_title(title):
+    return bool(title) and title not in _GENERIC_TITLES
+
+
 def compare_schedules(left, right, now):
     """Classify two bounded schedules without treating a shared show as proof.
 
@@ -91,9 +98,8 @@ def compare_schedules(left, right, now):
     high = now + EVIDENCE_LOOKAHEAD
     left_items = _clean_schedule(left, low, high)
     right_items = _clean_schedule(right, low, high)
-    if len(left_items) < MIN_MATCHED_PROGRAMS or len(right_items) < MIN_MATCHED_PROGRAMS:
-        return ScheduleComparison(UNKNOWN, "insufficient programme rows")
-
+    if not left_items or not right_items:
+        return ScheduleComparison(UNKNOWN, "insufficient shared time coverage")
     start = max(left_items[0][0], right_items[0][0], low)
     end = min(max(item[1] for item in left_items), max(item[1] for item in right_items), high)
     overlap = end - start
@@ -115,6 +121,13 @@ def compare_schedules(left, right, now):
         if min(a[1], b[1], end) > max(a[0], b[0], start)
     ]
     matched_seconds = _union_duration(matched_intervals, start, end)
+    identifying_intervals = [
+        (max(a[0], b[0], start), min(a[1], b[1], end), "")
+        for a, b in matches
+        if _is_identifying_title(a[2])
+        and min(a[1], b[1], end) > max(a[0], b[0], start)
+    ]
+    identifying_seconds = _union_duration(identifying_intervals, start, end)
     left_seconds = _union_duration(left_items, start, end)
     right_seconds = _union_duration(right_items, start, end)
     # Compare against the larger schedule footprint so a short fragment cannot
@@ -143,15 +156,13 @@ def compare_schedules(left, right, now):
         ):
             material_unmatched.append(item)
     dense = (
-        len(left_items) >= MIN_MATCHED_PROGRAMS
-        and len(right_items) >= MIN_MATCHED_PROGRAMS
-        and left_seconds >= overlap.total_seconds() * MIN_SCHEDULE_COVERAGE
+        left_seconds >= overlap.total_seconds() * MIN_SCHEDULE_COVERAGE
         and right_seconds >= overlap.total_seconds() * MIN_SCHEDULE_COVERAGE
     )
 
     if (
         dense
-        and len(matches) >= MIN_MATCHED_PROGRAMS
+        and identifying_seconds >= MIN_OVERLAP.total_seconds()
         and matched_days >= MIN_MATCHED_DAYS
         and coverage >= 0.94
         and not material_unmatched
@@ -165,7 +176,7 @@ def compare_schedules(left, right, now):
             DIFFERENT, "material unmatched programmes in shared coverage",
             len(matches), matched_days, overlap_hours, coverage,
         )
-    if dense and len(matches) < MIN_MATCHED_PROGRAMS and coverage < 0.35:
+    if dense and coverage < 0.35:
         return ScheduleComparison(
             DIFFERENT, "programme sequences substantially differ",
             len(matches), matched_days, overlap_hours, coverage,
@@ -278,7 +289,7 @@ def compare_tvg_id_pairs(candidate_groups, catalog, now):
 
     file_check_ids = unresolved_tvg_ids | {
         tvg_id for tvg_id in requested
-        if len(schedules.get(tvg_id, ())) < MIN_MATCHED_PROGRAMS
+        if not schedules.get(tvg_id)
     }
     scanned_file_ids = set()
     file_schedules = {}
@@ -351,10 +362,9 @@ def _schedule_fingerprint(rows, now):
 def _schedule_candidate_pairs(groups, schedules, now=None):
     """Return a safe superset of class pairs the comparator could equate.
 
-    Eight matched emissions necessarily imply at least eight shared title
-    occurrences. Counting multiplicity (rather than distinct titles) is a
-    necessary condition only; timestamps and subtitles are left to the actual
-    comparator. Exact schedule copies are represented once.
+    Shared non-generic title occurrences are a safe superset filter; exact
+    schedule copies are represented once. Timing and subtitles remain the
+    responsibility of the actual comparator.
     """
     now = now or datetime.now(timezone.utc)
     requested = {tvg_id for group in groups for tvg_id in group}
@@ -374,7 +384,7 @@ def _schedule_candidate_pairs(groups, schedules, now=None):
     for group in groups:
         reps = sorted({representative[tvg_id] for tvg_id in group})
         title_counts = {
-            rep: Counter(row[2] for row in fingerprint_by_id[rep] if row[2])
+            rep: Counter(row[2] for row in fingerprint_by_id[rep] if _is_identifying_title(row[2]))
             for rep in reps
         }
         postings = defaultdict(list)
@@ -388,7 +398,7 @@ def _schedule_candidate_pairs(groups, schedules, now=None):
                     shared_occurrences[(left, right)] += min(left_count, right_count)
         pairs_by_group.update(
             pair for pair, count in shared_occurrences.items()
-            if count >= MIN_MATCHED_PROGRAMS
+            if count
         )
     return pairs_by_group
 

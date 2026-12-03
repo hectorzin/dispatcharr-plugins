@@ -312,13 +312,18 @@ is an architectural invariant for future changes to the plugin:
 5. If no EPG entry is assigned, the mode falls back to its secondary identity
    resolution mechanisms, retaining their ambiguity and conflict protections.
 
-Schedule-candidate indexing is only a performance optimization. It uses
-normalized programme occurrences as a safe superset filter and collapses
-exactly identical bounded schedules into one representative. It never uses
-channel names, TVG-IDs, providers, resolutions, or unique-title thresholds to
-reject a pair that the schedule comparator could prove equivalent. Distinct
-schedule representatives are evaluated pairwise; approximate equivalence is
-never inferred transitively.
+Schedule equivalence requires at least 24 hours of effective coincident
+programming, with gaps and overlapping intervals counted only once, alongside
+the existing schedule density, coverage, timing, title, multi-day, and
+contradiction checks. Programme count is not a requirement, and generic titles
+such as “Sin emisión” or “Programa por determinar” do not prove identity.
+Schedule-candidate indexing is only a performance optimization: it uses
+normalized identifying title occurrences as a safe superset filter and
+collapses exactly identical bounded schedules into one representative. It
+never uses channel names, TVG-IDs, providers, or resolutions to reject a pair
+that the schedule comparator could prove equivalent. Distinct schedule
+representatives are evaluated pairwise; approximate equivalence is never
+inferred transitively.
 
 Identity evidence and permission to change data are separate decisions. A
 candidate fusion must still pass channel ownership and mapping-scope checks,
