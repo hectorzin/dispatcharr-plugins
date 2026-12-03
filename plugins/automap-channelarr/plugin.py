@@ -122,14 +122,14 @@ def _execute(settings, log, context, dry_run, triggered_by):
             old_state_bytes = _read_optional_bytes(state_file)
             try:
                 with transaction.atomic():
-                    final_state = _apply(run, ownership_state=state)
+                    final_state = _apply(run, ownership_state=state, config=config)
                     save_state(state_file, final_state, strict=True)
             except Exception:
                 _restore_optional_bytes(state_file, old_state_bytes)
                 raise
         else:
             with transaction.atomic():
-                final_state = _apply(run, ownership_state=state)
+                final_state = _apply(run, ownership_state=state, config=config)
             save_state(state_file, final_state)
 
     for warning in run.warnings:
@@ -452,7 +452,7 @@ def _fusion_blockers(Channel, channel_ids):
     return {channel_id: tuple(reasons) for channel_id, reasons in blocked.items()}
 
 
-def _apply(run, ownership_state=None):
+def _apply(run, ownership_state=None, config=None):
     """Execute a Plan's actions. Returns the final Mapping state, with the
     uuids of channels created here added."""
     from apps.channels.models import (
@@ -473,7 +473,7 @@ def _apply(run, ownership_state=None):
             and action.group_id is not None
             and action.group_id != action.expected_group_id
         ):
-            _validate_rehome(action, ownership_state or state)
+            _validate_rehome(action, ownership_state or state, config)
     profiles = list(ChannelProfile.objects.all())
     groups = {}
 
@@ -667,7 +667,7 @@ def _validate_merge(action, ownership_state):
         raise RuntimeError("fusion aborted: profile membership states conflict")
 
 
-def _validate_rehome(action, ownership_state):
+def _validate_rehome(action, ownership_state, config=None):
     """Revalidate ownership, EPG identity, scope and links before moving a channel."""
     from apps.channels.models import Channel, ChannelStream
 
@@ -708,6 +708,52 @@ def _validate_rehome(action, ownership_state):
             resolved = action.epg_identity
         else:
             resolved = assigned
+    elif action.normalized_name_key and action.epg_identity is None:
+        if config is None:
+            raise RuntimeError("channel move aborted: cannot revalidate normalized name without mapping config")
+        from .names import (
+            StreamInfo, _epg_identity_name_key, build_channel_entries,
+            clean_display_name,
+        )
+
+        current_snapshot = _read_snapshot(config)
+        streams_by_id = {
+            stream.id: stream
+            for pool_streams in current_snapshot.streams.values()
+            for stream in pool_streams
+        }
+        current_streams = [streams_by_id.get(stream_id) for stream_id in action.stream_ids]
+        if any(stream is None for stream in current_streams):
+            raise RuntimeError("channel move aborted: stream identity evidence changed")
+        entries = build_channel_entries(tuple(current_streams), config)
+        if (
+            len(entries) != 1
+            or entries[0].epg_conflict
+            or entries[0].epg_identity is not None
+            or action.normalized_name_key not in entries[0].name_keys
+        ):
+            raise RuntimeError("channel move aborted: stream EPG identity or normalized name evidence changed")
+        actual_name_key = _epg_identity_name_key(
+            StreamInfo(-1, channel.name or ""),
+            clean_display_name(channel.name or "", config.token_re), config,
+        )
+        # Older channels can retain the FULL token left behind when their
+        # original stream label ended in FULL HD. Accept that legacy spelling
+        # only when the current stream evidence contains the paired marker.
+        if (
+            actual_name_key != action.normalized_name_key
+            and (channel.name or "").rstrip().casefold().endswith(" full")
+            and any(stream.name.rstrip().casefold().endswith(" full hd")
+                    for stream in current_streams)
+        ):
+            legacy_name = (channel.name or "").rstrip()[:-5].rstrip()
+            actual_name_key = _epg_identity_name_key(
+                StreamInfo(-1, legacy_name),
+                clean_display_name(legacy_name, config.token_re), config,
+            )
+        if actual_name_key != action.normalized_name_key:
+            raise RuntimeError("channel move aborted: normalized name evidence changed")
+        resolved = action.epg_identity
     else:
         candidates = {
             identities.get(row["id"])

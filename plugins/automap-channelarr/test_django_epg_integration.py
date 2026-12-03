@@ -1783,13 +1783,13 @@ class DjangoEPGMatcherIntegrationTests(TestCase):
         from automap_channelarr import plugin as plugin_module
         original_apply = plugin_module._apply
 
-        def add_recording_then_apply(run, ownership_state=None):
+        def add_recording_then_apply(run, ownership_state=None, config=None):
             now = datetime.now(timezone.utc)
             Recording.objects.create(
                 channel=fixture["redundant"], start_time=now,
                 end_time=now + timedelta(hours=1),
             )
-            return original_apply(run, ownership_state=ownership_state)
+            return original_apply(run, ownership_state=ownership_state, config=config)
 
         with patch.object(plugin_module, "_apply", side_effect=add_recording_then_apply):
             result = self._run_plugin(fixture)

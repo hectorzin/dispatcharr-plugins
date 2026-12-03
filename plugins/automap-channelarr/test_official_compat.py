@@ -483,6 +483,247 @@ class OfficialScheduleEquivalenceIntegrationTests(TestCase):
             channel_group=self.group, url=f"http://example.invalid/{name}/{tvg_id}",
         )
 
+    def test_cross_rule_rehome_executes_all_three_evidence_types_and_is_idempotent(self):
+        from automap_channelarr.names import build_channel_entries
+        from automap_channelarr.planner import UpdateChannel, plan
+
+        for index, evidence in enumerate(("epg", "schedule", "name")):
+            with self.subTest(evidence=evidence):
+                target = ChannelGroup.objects.create(name=f"Priority {evidence} {index}")
+                source = ChannelGroup.objects.create(name=f"4K {evidence} {index}")
+                if evidence == "epg":
+                    first_epg = second_epg = self._epg(
+                        f"rehome.{index}.same", "Rehome Service",
+                    )
+                    first_tvg = second_tvg = first_epg.tvg_id
+                    assigned_epg = first_epg
+                elif evidence == "schedule":
+                    first_epg = self._epg(f"rehome.{index}.a", "Rehome Service")
+                    second_epg = self._epg(f"rehome.{index}.b", "Rehome Service")
+                    self._programs(first_epg)
+                    self._programs(second_epg)
+                    first_tvg, second_tvg = first_epg.tvg_id, second_epg.tvg_id
+                    assigned_epg = second_epg
+                else:
+                    first_epg = second_epg = assigned_epg = None
+                    first_tvg, second_tvg = f"provider.a.{index}", f"provider.b.{index}"
+
+                first_stream = Stream.objects.create(
+                    name="Rehome Service HD", tvg_id=first_tvg,
+                    m3u_account=self.account, channel_group=target,
+                    url=f"http://example.invalid/rehome/{evidence}/{index}/hd",
+                )
+                second_stream = Stream.objects.create(
+                    name="Rehome Service UHD", tvg_id=second_tvg,
+                    m3u_account=self.account, channel_group=source,
+                    url=f"http://example.invalid/rehome/{evidence}/{index}/uhd",
+                )
+                channel = Channel.objects.create(
+                    channel_number=3000 + index,
+                    name="Rehome Service UHD",
+                    tvg_id=second_tvg if second_tvg else f"private.{index}",
+                    epg_data=assigned_epg, channel_group=source, user_level=0,
+                )
+                ChannelStream.objects.create(channel=channel, stream=first_stream, order=0)
+                ChannelStream.objects.create(channel=channel, stream=second_stream, order=1)
+                settings = {
+                    "rules": f"{target.name} = {5000 + index}\n{source.name} = {3000 + index}",
+                    "grouping_mode": "epg_identity_name",
+                    "allow_cross_group_merging": True,
+                    "orphan_grace_days": 0,
+                }
+                config, errors, _warnings = load_config(settings, set())
+                self.assertFalse(errors)
+                snapshot = _read_snapshot(config)
+                source_entries = build_channel_entries(
+                    snapshot.streams[(None, source.name)], config,
+                )
+                self.assertEqual(len(source_entries), 1)
+                state = MappingState().remember(
+                    config.rules[1].pool_id, source_entries[0].key, str(channel.uuid),
+                )
+                planned = plan(config, snapshot, state, timezone.now())
+                moves = [action for action in planned.actions
+                         if isinstance(action, UpdateChannel)
+                         and action.channel_id == channel.pk
+                         and action.group_id == target.pk]
+                self.assertEqual(len(moves), 1, planned.warnings)
+
+                with tempfile.TemporaryDirectory(prefix="automap-rehome-evidence-") as data_dir:
+                    save_state(str(Path(data_dir) / "state.json"), state)
+                    context = {
+                        "logger": logging.getLogger(f"automap-rehome-{evidence}"),
+                        "settings": settings, "data_dir": data_dir,
+                    }
+                    result = Plugin().run("run_now", {}, context)
+                    self.assertEqual(result["status"], "success", result)
+                    channel.refresh_from_db()
+                    self.assertEqual(channel.channel_group_id, target.pk)
+                    self.assertEqual(channel.channel_number, 5000 + index)
+                    self.assertEqual(
+                        set(ChannelStream.objects.filter(channel=channel).values_list(
+                            "stream_id", flat=True,
+                        )), {first_stream.pk, second_stream.pk},
+                    )
+                    second_run = Plugin().run("run_now", {}, context)
+                    self.assertEqual(second_run["status"], "success", second_run)
+                    self.assertIn("0 updated", second_run["message"])
+
+    def test_axn_full_hd_legacy_channel_rehomes_by_normalized_name(self):
+        from automap_channelarr.names import build_channel_entries
+
+        target = ChannelGroup.objects.create(name="AXN thematic")
+        source = ChannelGroup.objects.create(name="AXN 4K")
+        first_stream = Stream.objects.create(
+            name="AXN FULL HD", tvg_id="axn.provider.fullhd",
+            m3u_account=self.account, channel_group=target,
+            url="http://example.invalid/axn/fullhd",
+        )
+        second_stream = Stream.objects.create(
+            name="AXN HD", tvg_id="axn.provider.hd",
+            m3u_account=self.account, channel_group=source,
+            url="http://example.invalid/axn/hd",
+        )
+        channel = Channel.objects.create(
+            channel_number=3988, name="AXN FULL", tvg_id="axn.private",
+            channel_group=source, user_level=0,
+        )
+        ChannelStream.objects.create(channel=channel, stream=first_stream, order=0)
+        ChannelStream.objects.create(channel=channel, stream=second_stream, order=1)
+        settings = {
+            "rules": f"{target.name} = 5988\n{source.name} = 3988",
+            "grouping_mode": "epg_identity_name", "allow_cross_group_merging": True,
+        }
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+        entry = build_channel_entries(snapshot.streams[(None, source.name)], config)[0]
+        self.assertEqual(entry.name_keys, ("axn",))
+        state = MappingState().remember(config.rules[1].pool_id, entry.key, str(channel.uuid))
+        with tempfile.TemporaryDirectory(prefix="automap-axn-full-rehome-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            result = Plugin().run("run_now", {}, {
+                "logger": logging.getLogger("automap-axn-full-rehome"),
+                "settings": settings, "data_dir": data_dir,
+            })
+        self.assertEqual(result["status"], "success", result)
+        channel.refresh_from_db()
+        self.assertEqual(channel.channel_group_id, target.pk)
+        self.assertEqual(channel.channel_number, 5988)
+
+    def test_cross_rule_rehome_aborts_if_name_evidence_changes_without_partial_writes(self):
+        from django.db import transaction
+        from automap_channelarr.names import build_channel_entries
+        from automap_channelarr.planner import UpdateChannel, plan
+        from automap_channelarr.plugin import _apply
+
+        target = ChannelGroup.objects.create(name="Priority stale-name")
+        source = ChannelGroup.objects.create(name="4K stale-name")
+        first_stream = Stream.objects.create(
+            name="Stable Service HD", tvg_id="stable.provider.a",
+            m3u_account=self.account, channel_group=target,
+            url="http://example.invalid/stale-name/hd",
+        )
+        second_stream = Stream.objects.create(
+            name="Stable Service UHD", tvg_id="stable.provider.b",
+            m3u_account=self.account, channel_group=source,
+            url="http://example.invalid/stale-name/uhd",
+        )
+        channel = Channel.objects.create(
+            channel_number=3999, name="Stable Service UHD", tvg_id="private.stable",
+            channel_group=source, user_level=0,
+        )
+        ChannelStream.objects.create(channel=channel, stream=first_stream, order=0)
+        ChannelStream.objects.create(channel=channel, stream=second_stream, order=1)
+        settings = {
+            "rules": f"{target.name} = 5999\n{source.name} = 3999",
+            "grouping_mode": "epg_identity_name", "allow_cross_group_merging": True,
+        }
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+        entry = build_channel_entries(snapshot.streams[(None, source.name)], config)[0]
+        state = MappingState().remember(config.rules[1].pool_id, entry.key, str(channel.uuid))
+        run = plan(config, snapshot, state, timezone.now())
+        self.assertTrue(any(isinstance(action, UpdateChannel) and action.channel_id == channel.pk
+                            and action.group_id == target.pk for action in run.actions))
+
+        channel.name = "Changed service name"
+        channel.save(update_fields=["name"])
+        original_group = channel.channel_group_id
+        original_links = set(ChannelStream.objects.filter(channel=channel).values_list(
+            "stream_id", flat=True,
+        ))
+        with self.assertRaisesRegex(RuntimeError, "normalized name evidence changed"):
+            with transaction.atomic():
+                _apply(run, ownership_state=state, config=config)
+        channel.refresh_from_db()
+        self.assertEqual(channel.channel_group_id, original_group)
+        self.assertEqual(channel.channel_number, 3999)
+        self.assertEqual(set(ChannelStream.objects.filter(channel=channel).values_list(
+            "stream_id", flat=True,
+        )), original_links)
+        self.assertEqual(state.uuid_for(config.rules[1].pool_id, entry.key), str(channel.uuid))
+
+    def test_cross_rule_normalized_name_does_not_override_contradictory_epg_ids(self):
+        from automap_channelarr.planner import UpdateChannel, plan
+
+        target = ChannelGroup.objects.create(name="Priority conflict-name")
+        source = ChannelGroup.objects.create(name="4K conflict-name")
+        first_epg = self._epg("conflict.name.a", "Clashing Service")
+        second_epg = self._epg("conflict.name.b", "Clashing Service")
+        first_stream = Stream.objects.create(
+            name="Clashing Service HD", tvg_id=first_epg.tvg_id,
+            m3u_account=self.account, channel_group=target,
+            url="http://example.invalid/conflict-name/hd",
+        )
+        second_stream = Stream.objects.create(
+            name="Clashing Service UHD", tvg_id=second_epg.tvg_id,
+            m3u_account=self.account, channel_group=source,
+            url="http://example.invalid/conflict-name/uhd",
+        )
+        channel = Channel.objects.create(
+            channel_number=3998, name="Clashing Service UHD", tvg_id=second_epg.tvg_id,
+            channel_group=source, user_level=0,
+        )
+        ChannelStream.objects.create(channel=channel, stream=first_stream, order=0)
+        ChannelStream.objects.create(channel=channel, stream=second_stream, order=1)
+        settings = {
+            "rules": f"{target.name} = 5998\n{source.name} = 3998",
+            "grouping_mode": "epg_identity_name", "allow_cross_group_merging": True,
+        }
+        config, errors, _warnings = load_config(settings, set())
+        self.assertFalse(errors)
+        snapshot = _read_snapshot(config)
+        from automap_channelarr.names import build_channel_entries
+        source_entry = build_channel_entries(snapshot.streams[(None, source.name)], config)[0]
+        state = MappingState().remember(
+            config.rules[1].pool_id, source_entry.key, str(channel.uuid),
+        )
+        planned = plan(config, snapshot, state, timezone.now())
+        self.assertFalse(any(
+            isinstance(action, UpdateChannel)
+            and action.channel_id == channel.pk
+            and action.group_id == target.pk
+            for action in planned.actions
+        ))
+        self.assertTrue(any("not proven equivalent" in warning for warning in planned.warnings))
+        self.assertEqual(state.uuid_for(config.rules[1].pool_id, source_entry.key), str(channel.uuid))
+        with tempfile.TemporaryDirectory(prefix="automap-rehome-conflict-") as data_dir:
+            save_state(str(Path(data_dir) / "state.json"), state)
+            context = {
+                "logger": logging.getLogger("automap-rehome-conflict"),
+                "settings": settings, "data_dir": data_dir,
+            }
+            result = Plugin().run("run_now", {}, context)
+        self.assertEqual(result["status"], "success", result)
+        channel.refresh_from_db()
+        self.assertEqual(channel.channel_group_id, source.pk)
+        self.assertEqual(channel.channel_number, 3998)
+        self.assertEqual(set(ChannelStream.objects.filter(channel=channel).values_list(
+            "stream_id", flat=True,
+        )), {first_stream.pk, second_stream.pk})
+
     def _write_xmltv(self, directory, epgs, *, changed_tvg_id=None, count=14,
                      step=timedelta(hours=2), duration=timedelta(hours=2)):
         now = timezone.now().replace(microsecond=0)

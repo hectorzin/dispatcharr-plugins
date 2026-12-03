@@ -80,6 +80,7 @@ class UpdateChannel:
     epg_identity: object | None = None
     owner_pool_ids: tuple = ()
     allowed_group_ids: tuple = ()
+    normalized_name_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -226,6 +227,8 @@ def plan(config, snapshot, state, now_local):
     actions, state, summary = _plan_actions(
         pools, snapshot, state, creates, deletions, fusion_survivor_ids,
         write_blocked_ids, ownership_state,
+        allow_name_rehome=(config.grouping_mode == "epg_identity_name"
+                           and config.allow_cross_group_merging),
     )
     actions.extend(fusions)
     if repack:
@@ -1281,7 +1284,7 @@ def _link_changes(existing_ids, wanted_ids):
 def _plan_actions(
     pools, snapshot, state, creates, deletions,
     fusion_survivor_ids=frozenset(), write_blocked_ids=frozenset(),
-    ownership_state=None,
+    ownership_state=None, allow_name_rehome=False,
 ):
     actions = []
     summary = []
@@ -1358,6 +1361,11 @@ def _plan_actions(
                         if not candidate.is_event
                         and snapshot.group_ids.get(candidate.target_name) is not None
                     })) if target_id is not None and channel.group_id != target_id else (),
+                    normalized_name_key=(entry.name_keys[0]
+                                         if target_id is not None
+                                         and channel.group_id != target_id
+                                         and allow_name_rehome
+                                         and entry.name_keys else None),
                 ))
 
         for cpool, key, number, _skipped in creates:
