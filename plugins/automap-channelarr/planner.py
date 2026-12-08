@@ -224,6 +224,7 @@ def plan(config, snapshot, state, now_local):
         for fusion in fusions
     ]
     fusion_survivor_ids = {action.survivor_id for action in fusions}
+    write_blocked_ids = write_blocked_ids | {action.redundant_id for action in fusions}
     actions, state, summary = _plan_actions(
         pools, snapshot, state, creates, deletions, fusion_survivor_ids,
         write_blocked_ids, ownership_state,
