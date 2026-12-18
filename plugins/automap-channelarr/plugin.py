@@ -155,6 +155,8 @@ def _execute(settings, log, context, dry_run, triggered_by):
 
 def _read_snapshot(config):
     """Every database fact the planner needs, read once."""
+    if not config.diversify_failover_sources:
+        return _read_snapshot_with_resolver(config, None)
     resolver_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
     try:
         return _read_snapshot_with_resolver(config, resolver_pool)
@@ -163,6 +165,7 @@ def _read_snapshot(config):
 
 
 def _read_snapshot_with_resolver(config, resolver_pool):
+    from apps.m3u.models import M3UAccount
     from apps.channels.models import (
         Channel,
         ChannelGroup,
@@ -171,6 +174,10 @@ def _read_snapshot_with_resolver(config, resolver_pool):
         Stream,
     )
     rules = config.rules + config.event_rules
+    account_active_by_id = (
+        dict(M3UAccount.objects.values_list("id", "is_active"))
+        if config.diversify_failover_sources else {}
+    )
     resolved_hosts = {}
     resolver_futures = {}
 
@@ -219,19 +226,35 @@ def _read_snapshot_with_resolver(config, resolver_pool):
                 channel_group_id=group_id, enabled=True, auto_channel_sync=True
             )
             qs = Stream.objects.filter(channel_group_id=group_id, is_stale=False)
+            account_enabled = {}
+            if config.diversify_failover_sources:
+                account_rows = ChannelGroupM3UAccount.objects.filter(
+                    channel_group_id=group_id
+                ).values_list("m3u_account_id", "enabled", "m3u_account__is_active")
+                account_enabled.update({
+                    account_id: bool(relation_enabled and account_active)
+                    for account_id, relation_enabled, account_active in account_rows
+                })
             if account:
                 clash = clash.filter(m3u_account__name=account)
                 qs = qs.filter(m3u_account__name=account)
             if clash.exists():
                 clashes.add((account, group))
-            stream_rows = list(qs.order_by("id").values(
-                    "id", "name", "tvg_id", "m3u_account_id", "logo_url",
-                    "url", "stream_id"
-                ))
+            stream_fields = ["id", "name", "tvg_id", "m3u_account_id", "logo_url"]
+            if config.diversify_failover_sources:
+                stream_fields.extend(("url", "stream_id"))
+            stream_rows = list(qs.order_by("id").values(*stream_fields))
             for row in stream_rows:
-                row["source_identity"] = source_identity(
-                    row.pop("url", None), row.pop("stream_id", None), resolve_host,
-                )
+                if config.diversify_failover_sources:
+                    row["account_enabled"] = account_enabled.get(
+                        row["m3u_account_id"],
+                        account_active_by_id.get(
+                            row["m3u_account_id"], row["m3u_account_id"] is None,
+                        ),
+                    )
+                    row["source_identity"] = source_identity(
+                        row.pop("url", None), row.pop("stream_id", None), resolve_host,
+                    )
             streams[(account, group)] = stream_rows
 
     channel_rows = list(Channel.objects.values(
@@ -313,6 +336,11 @@ def _read_snapshot_with_resolver(config, resolver_pool):
     ):
         links.setdefault(channel_id, []).append(stream_id)
         linked_channels_by_stream.setdefault(stream_id, []).append(channel_id)
+
+    linked_stream_ids = {stream_id for ids in links.values() for stream_id in ids}
+    stale_stream_ids = frozenset(Stream.objects.filter(
+        pk__in=linked_stream_ids, is_stale=True,
+    ).values_list("id", flat=True))
 
     # Resolve stream identities from the host catalog. In epg_identity_name,
     # a consistent assigned EPG identity on every current owner is stronger
@@ -413,6 +441,7 @@ def _read_snapshot_with_resolver(config, resolver_pool):
         ambiguous_epg_names=frozenset(ambiguous_epg_names),
         fusion_blockers=_fusion_blockers(Channel, tuple(channels)),
         profile_memberships=_profile_memberships(tuple(channels)),
+        stale_stream_ids=stale_stream_ids,
     )
 
 
@@ -580,7 +609,7 @@ def _apply(run, ownership_state=None, config=None):
 
 def _validate_merge(action, ownership_state):
     """Recheck ownership, identity, links and dependencies under the write lock."""
-    from apps.channels.models import Channel, ChannelStream
+    from apps.channels.models import Channel, ChannelStream, Stream
 
     channels = {
         channel.pk: channel
@@ -668,9 +697,20 @@ def _validate_merge(action, ownership_state):
         channel_id__in=(survivor.pk, redundant.pk)
     ).values_list("channel_id", "stream_id"):
         links_by_channel.setdefault(channel_id, set()).add(stream_id)
+    linked_ids = set().union(*links_by_channel.values()) if links_by_channel else set()
+    stale_ids = set(Stream.objects.select_for_update().filter(
+        pk__in=linked_ids, is_stale=True,
+    ).values_list("id", flat=True))
     for channel in (survivor, redundant):
         identity, conflict, tvg_identity, assigned_identity = channel_identity(channel)
-        linked_streams = links_by_channel.get(channel.pk, set()) & set(action.stream_ids)
+        current_links = links_by_channel.get(channel.pk, set()) - stale_ids
+        external_links = current_links - set(action.stream_ids)
+        if external_links:
+            role = "survivor" if channel.pk == survivor.pk else "redundant channel"
+            raise RuntimeError(
+                f"fusion aborted: {role} has unplanned active stream associations"
+            )
+        linked_streams = current_links & set(action.stream_ids)
         if conflict or (
             assigned_identity is not None
             and assigned_identity != action.epg_identity
@@ -691,7 +731,7 @@ def _validate_merge(action, ownership_state):
     blocked = _fusion_blockers(Channel, (redundant.pk,)).get(redundant.pk, ())
     if blocked:
         raise RuntimeError("fusion aborted: " + "; ".join(blocked))
-    links = links_by_channel.get(redundant.pk, set())
+    links = links_by_channel.get(redundant.pk, set()) - stale_ids
     if not links.issubset(action.stream_ids):
         raise RuntimeError("fusion aborted: redundant channel has unplanned stream associations")
 
@@ -854,7 +894,7 @@ def _revalidate_schedule_identity(identity, catalog):
 
 
 def _merge_channel(action, ownership_state):
-    from apps.channels.models import Channel, ChannelProfileMembership, ChannelStream
+    from apps.channels.models import Channel, ChannelProfileMembership, ChannelStream, Stream
 
     # Repeat immediately before each delete so a later action cannot make a
     # previously checked candidate unsafe within the same run.
@@ -868,9 +908,21 @@ def _merge_channel(action, ownership_state):
     existing_streams = set(ChannelStream.objects.filter(
         channel=survivor
     ).values_list("stream_id", flat=True))
-    for stream_id in ChannelStream.objects.filter(channel=redundant).values_list(
-        "stream_id", flat=True
-    ):
+    redundant_stream_ids = list(ChannelStream.objects.filter(
+        channel=redundant
+    ).values_list("stream_id", flat=True))
+    stale_redundant_ids = set(Stream.objects.select_for_update().filter(
+        pk__in=redundant_stream_ids, is_stale=True,
+    ).values_list("id", flat=True))
+    for stream_id in redundant_stream_ids:
+        if stream_id not in action.stream_ids:
+            if stream_id in stale_redundant_ids:
+                # The redundant channel is being deleted; dropping its stale
+                # association avoids carrying stale ordering entries forward.
+                continue
+            raise RuntimeError(
+                "fusion aborted: redundant channel has unplanned active stream associations"
+            )
         if stream_id not in existing_streams:
             ChannelStream.objects.create(
                 channel=survivor, stream_id=stream_id,
@@ -987,7 +1039,7 @@ def _locked_execute(settings, log, context, dry_run, triggered_by):
 
 class Plugin:
     name = "Automap Channelarr"
-    version = "0.4.2.0.1"
+    version = "0.4.2.0.2"
     description = (
         "Deterministic rule-based channel mapper: pools each M3U group's streams "
         "by normalized name and lays them out as channels from a configured "
@@ -1069,6 +1121,17 @@ class Plugin:
                 "4K, UHD, FHD, HD, SD, 2160p, 1080p/i, 720p, 576p/i, 480p/i, "
                 "HEVC, H265 and 50FPS are always removed, and so are '(N)' / "
                 "'(X)' tags on regular channels."
+            ),
+        },
+        {
+            "id": "diversify_failover_sources",
+            "label": "Diversify failover stream sources",
+            "type": "boolean",
+            "default": True,
+            "help_text": (
+                "Prioritize different stream sources within each quality level "
+                "to avoid consecutive retries against the same source across "
+                "multiple accounts."
             ),
         },
         {

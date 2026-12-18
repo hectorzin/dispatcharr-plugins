@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlsplit
 
-from .config import EXTRA_STRIP, QUALITY_RANKS, UNMARKED_RANK
+from .config import EXTRA_STRIP, NAME_QUALITY_TOKENS, QUALITY_RANKS, UNMARKED_RANK
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class StreamInfo:
     logo_url: str | None = None
     epg_identity: object | None = None
     source_identity: object | None = None
+    account_enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -86,11 +87,41 @@ _TVG_ID_PLACEHOLDERS = frozenset((
     "0", "default", "ext", "generic", "n/a", "na", "none", "null",
     "undefined", "unknown",
 ))
-_QUALITY_RES = [
-    (re.compile(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", re.IGNORECASE), rank)
-    for token, rank in QUALITY_RANKS.items()
-]
-_NAME_ONLY_MARKERS = (*QUALITY_RANKS, *EXTRA_STRIP, "fullhd", "hd+")
+# Quality matching is deliberately separate from name-cleaning tokens so new
+# resolution labels do not change normalization, EPG identity, or grouping.
+_QUALITY_ALTERNATIVES = "|".join(
+    r"[\s._:/-]+".join(re.escape(part) for part in token.split())
+    for token in sorted(QUALITY_RANKS, key=len, reverse=True)
+)
+_QUALITY_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + _QUALITY_ALTERNATIVES
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_TECHNICAL_SUFFIX = (
+    r"(?:HEVC|H\.?265|H\.?264|HDR10?|DOLBY[._ -]?VISION|"
+    r"\d{2,3}FPS|FPS\d{0,3})"
+)
+_QUALITY_ATTACHED_RE = re.compile(
+    r"(?i)(?P<marker>(?:" + _QUALITY_ALTERNATIVES + r"))"
+    r"(?:(?:[._:/-]?)" + _TECHNICAL_SUFFIX + r")*"
+    r"(?:\s+\d+)?$"
+)
+_QUALITY_TOKEN_RANK = {
+    normalized: max(
+        rank for token, rank in QUALITY_RANKS.items()
+        if re.sub(r"[^a-z0-9+]", "", token.casefold()) == normalized
+    )
+    for normalized in {
+        re.sub(r"[^a-z0-9+]", "", token.casefold())
+        for token in QUALITY_RANKS
+    }
+}
+_QUALITY_SUFFIX_RE = re.compile(
+    r"(?i)(HD\s*PLUS|HDPLUS|HD\+?|SD)(?:\s+\d+)?$"
+)
+_NAME_ONLY_MARKERS = (*NAME_QUALITY_TOKENS, *EXTRA_STRIP, "fullhd", "hd+")
 _NAME_ONLY_TRAILING_MARKER_RE = re.compile(
     r"(?:[\s._:/-]*)(?:"
     + "|".join(
@@ -154,7 +185,9 @@ def build_channel_entries(streams, config):
             key=key,
             name=pick_display_name(variants[key]),
             name_keys=tuple(name_keys[key]),
-            streams=order_streams(members[key], config.cap_rank),
+            streams=order_streams(
+                members[key], config.cap_rank, config.diversify_failover_sources,
+            ),
         )
         for key in order
     )
@@ -204,7 +237,9 @@ def _build_epg_identity_entries(named, config):
             key=repr(key),
             name=pick_display_name(variants[key]),
             name_keys=tuple(name_keys[key]),
-            streams=order_streams(members[key], config.cap_rank),
+            streams=order_streams(
+                members[key], config.cap_rank, config.diversify_failover_sources,
+            ),
             epg_identity=identities[key],
             epg_conflict=conflicts[key],
         )
@@ -241,30 +276,41 @@ def _strip_country_markers(name):
     return name
 
 
-def order_streams(streams, cap_rank):
-    """Failover order: quality, then round-robin distinct sources, then
-    account and stream id; apply the quality cap after ranking."""
+def order_streams(streams, cap_rank, diversify=True):
+    """Order by quality and optionally round-robin distinct active sources."""
     by_quality = defaultdict(list)
     for stream in streams:
         by_quality[detect_quality(stream.name)].append(stream)
 
+    if not diversify:
+        ranked = [
+            (stream, quality)
+            for quality in sorted(by_quality, reverse=True)
+            for stream in sorted(
+                by_quality[quality],
+                key=lambda item: (item.m3u_account_id or 0, item.id),
+            )
+        ]
+        return tuple(stream for stream, _rank in apply_quality_cap(ranked, cap_rank))
+
     ranked = []
     for quality in sorted(by_quality, reverse=True):
-        groups = defaultdict(deque)
-        for stream in sorted(
-            by_quality[quality],
-            key=lambda item: (item.m3u_account_id or 0, item.id),
-        ):
-            identity = stream.source_identity
-            # Missing/uncertain identity must never accidentally collapse
-            # streams into one source bucket.
-            key = identity if identity is not None else ("unknown", stream.id)
-            groups[key].append(stream)
-        while groups:
-            for key in tuple(groups):
-                ranked.append((groups[key].popleft(), quality))
-                if not groups[key]:
-                    del groups[key]
+        for enabled in (True, False):
+            groups = defaultdict(deque)
+            for stream in sorted(
+                (item for item in by_quality[quality] if item.account_enabled is enabled),
+                key=lambda item: (item.m3u_account_id or 0, item.id),
+            ):
+                identity = stream.source_identity
+                # Missing/uncertain identity must never accidentally collapse
+                # streams into one source bucket.
+                key = identity if identity is not None else ("unknown", stream.id)
+                groups[key].append(stream)
+            while groups:
+                for key in tuple(groups):
+                    ranked.append((groups[key].popleft(), quality))
+                    if not groups[key]:
+                        del groups[key]
 
     return tuple(stream for stream, _rank in apply_quality_cap(ranked, cap_rank))
 
@@ -304,6 +350,12 @@ def _original_stream_id(value, path):
     match = re.search(r"(?:^|/)([0-9]+)\.(?:ts|m3u8)$", path or "", re.IGNORECASE)
     if match and int(match.group(1)) > 0:
         return str(int(match.group(1)))
+    # M3U credential paths observed in production end in /user/password/id.
+    # Accept a bare numeric final segment only when two preceding segments
+    # exist, so unrelated one-segment numeric URLs are left independent.
+    match = re.fullmatch(r"/(?!live(?:/|$))[^/]+/[^/]+/([0-9]+)", path or "", re.IGNORECASE)
+    if match and int(match.group(1)) > 0:
+        return str(int(match.group(1)))
     return None
 
 
@@ -316,11 +368,36 @@ def name_matches(name, fragments):
 def detect_quality(name):
     """Highest quality rank found in the raw name, or the unmarked rank."""
     best = None
-    for pattern, rank in _QUALITY_RES:
-        if pattern.search(name):
-            if best is None or rank > best:
-                best = rank
+    for match in _QUALITY_TOKEN_RE.finditer(name):
+        rank = _quality_token_rank(match.group(0))
+        if rank is not None and (best is None or rank > best):
+            best = rank
+
+    # Provider labels may append the full quality marker directly to the name,
+    # followed by known technical tags and/or a separated channel number.
+    attached = _QUALITY_ATTACHED_RE.search(name)
+    if attached and attached.start("marker") > 0 and (
+        name[attached.start("marker") - 1].isupper()
+        or name[attached.start("marker") - 1].isdigit()
+    ):
+        rank = _quality_token_rank(attached.group("marker"))
+        if rank is not None and (best is None or rank > best):
+            best = rank
+
+    # Also support simple attached HD/HD+/SD labels before a separated number.
+    suffix = _QUALITY_SUFFIX_RE.search(name)
+    if suffix and suffix.start() > 0 and (
+        name[suffix.start() - 1].isupper() or name[suffix.start() - 1].isdigit()
+    ):
+        rank = _quality_token_rank(suffix.group(1))
+        if best is None or rank > best:
+            best = rank
     return best if best is not None else UNMARKED_RANK
+
+
+def _quality_token_rank(token):
+    normalized = re.sub(r"[^a-z0-9+]", "", token.casefold())
+    return _QUALITY_TOKEN_RANK.get(normalized)
 
 
 def clean_display_name(name, token_re):

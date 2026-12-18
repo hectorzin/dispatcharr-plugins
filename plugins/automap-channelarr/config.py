@@ -6,16 +6,24 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-# Quality markers that carry a rank (higher = better). Unmarked names rank 20,
-# so failover order is 4K/UHD > FHD > HD > unmarked > SD. Resolution markers
-# rank with their tier.
+# Quality markers that carry a rank (higher = better). Unmarked names rank 20;
+# detect_quality applies the configured resolution preference order.
 QUALITY_RANKS = {
+    "8k": 70,
+    "4320p": 70,
+    "ultra hd": 60,
+    "ultrahd": 60,
+    "uhd": 60,
     "4k": 50,
-    "uhd": 50,
     "2160p": 50,
+    "full hd": 40,
+    "fullhd": 40,
     "fhd": 40,
     "1080p": 40,
     "1080i": 40,
+    "hd plus": 35,
+    "hdplus": 35,
+    "hd+": 35,
     "hd": 30,
     "720p": 30,
     "sd": 10,
@@ -24,6 +32,11 @@ QUALITY_RANKS = {
     "480p": 10,
     "480i": 10,
 }
+# Keep normalization behavior stable when quality detection gains markers.
+NAME_QUALITY_TOKENS = (
+    "4k", "uhd", "2160p", "fhd", "1080p", "1080i", "hd", "720p",
+    "sd", "576p", "576i", "480p", "480i",
+)
 UNMARKED_RANK = 20
 
 # Stripped from names but carrying no rank.
@@ -66,6 +79,7 @@ class Config:
     group_by_normalized_name: bool = False
     grouping_mode: str = ""
     allow_cross_group_merging: bool = False
+    diversify_failover_sources: bool = True
 
 
 def load_config(settings, account_names):
@@ -121,6 +135,7 @@ def load_config(settings, account_names):
         group_by_normalized_name=bool(settings.get("group_by_normalized_name", False)),
         grouping_mode=(settings.get("grouping_mode") or ""),
         allow_cross_group_merging=bool(settings.get("allow_cross_group_merging", False)),
+        diversify_failover_sources=bool(settings.get("diversify_failover_sources", True)),
         token_re=build_token_re(build_strip_tokens(extra_tokens)),
         event_token_re=build_token_re(
             build_strip_tokens(event_tokens if (event_tokens or "").strip() else extra_tokens)
@@ -139,7 +154,7 @@ def load_config(settings, account_names):
 
 def build_strip_tokens(extra_tokens_setting):
     """Default quality/codec tokens plus ';'-separated extras."""
-    tokens = list(QUALITY_RANKS.keys()) + list(EXTRA_STRIP)
+    tokens = list(NAME_QUALITY_TOKENS) + list(EXTRA_STRIP)
     for part in (extra_tokens_setting or "").split(";"):
         part = part.strip().lower()
         if part and part not in tokens:

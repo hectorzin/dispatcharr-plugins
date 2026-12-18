@@ -92,7 +92,10 @@ def _group_events(parsed, config, order, now_local, today, local_tz, stale_cutof
             key=key,
             name=name,
             name_keys=(name,),
-            streams=order_streams(group["streams"], config.cap_rank),
+            streams=order_streams(
+                group["streams"], config.cap_rank,
+                config.diversify_failover_sources,
+            ),
             start_dt=group["start_dt"],
         ))
     entries.sort(

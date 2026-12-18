@@ -47,6 +47,7 @@ class Snapshot:
     ambiguous_epg_names: frozenset = frozenset()
     fusion_blockers: dict = field(default_factory=dict)  # channel id -> safety reason(s)
     profile_memberships: dict = field(default_factory=dict)  # channel id -> {profile id: enabled}
+    stale_stream_ids: frozenset = frozenset()  # confirmed stale stream rows
 
 
 @dataclass(frozen=True)
@@ -356,6 +357,7 @@ def _consolidate_epg_entries_across_rules(pools, config):
         streams = order_streams(
             tuple(stream for entry in entries for stream in entry.streams),
             config.cap_rank,
+            config.diversify_failover_sources,
         )
         names = tuple(dict.fromkeys(
             name for entry in entries for name in entry.name_keys
@@ -411,6 +413,7 @@ def _consolidate_epg_entries_across_rules(pools, config):
                 streams=order_streams(
                     tuple(stream for entry in entries for stream in entry.streams),
                     config.cap_rank,
+                    config.diversify_failover_sources,
                 ),
                 epg_identity=identity,
             )
@@ -671,6 +674,10 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         channel_id: set(stream_ids)
         for channel_id, stream_ids in snapshot.links.items()
     }
+
+    def effective_links(channel_id):
+        """Current associations excluding only database-confirmed stale rows."""
+        return links_by_channel.get(channel_id, set()) - snapshot.stale_stream_ids
     for channel in snapshot.channels.values():
         candidate_identity = (
             channel.epg_identity
@@ -693,7 +700,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
         return channel_ids
 
     def channel_matches_identity(channel, identity, stream_ids, stream_identities):
-        channel_stream_ids = set(snapshot.links.get(channel.id, ()))
+        channel_stream_ids = effective_links(channel.id)
         linked = (
             bool(channel_stream_ids & set(stream_ids))
             and channel_stream_ids.issubset(stream_ids)
@@ -885,7 +892,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     elif any(channel.uuid not in all_owned_uuids for channel in candidates):
                         reason = "channel is not tracked as AutoMap-owned in this mapping plan"
                     elif any(
-                        not set(snapshot.links.get(channel.id, ())).issubset(expected_stream_ids)
+                        not effective_links(channel.id).issubset(expected_stream_ids)
                         for channel in candidates
                     ):
                         reason = "channel has streams outside this cross-group name plan"
@@ -913,7 +920,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                     blocked_candidates = []
                     for redundant in candidates[1:]:
                         reasons = list(blockers_by_id.get(redundant.id, ()))
-                        redundant_links = set(snapshot.links.get(redundant.id, ()))
+                        redundant_links = effective_links(redundant.id)
                         if not redundant_links.issubset(expected_stream_ids):
                             reasons.append("has stream associations outside this name plan")
                         redundant_profiles = snapshot.profile_memberships.get(redundant.id, {})
@@ -1011,7 +1018,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                         and channel.epg_identity == entry.epg_identity
                     )
                     or channel.epg_tvg_identity == entry.epg_identity
-                    or bool(set(snapshot.links.get(channel.id, ())) & set(expected_stream_ids))
+                    or bool(effective_links(channel.id) & set(expected_stream_ids))
                 )
             ]
             if len(compatible) < 2:
@@ -1023,7 +1030,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                             write_blocked.add(channel.id)
                     elif (
                         channel.group_id != target_id
-                        and set(snapshot.links.get(channel.id, ())) - set(expected_stream_ids)
+                        and effective_links(channel.id) - set(expected_stream_ids)
                     ):
                         reason = "channel has streams outside this cross-group identity plan"
                         pool.blocked_keys.add(key)
@@ -1050,7 +1057,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             ))
             survivor = compatible[0]
             survivor_extra_links = (
-                set(snapshot.links.get(survivor.id, ())) - set(expected_stream_ids)
+                effective_links(survivor.id) - set(expected_stream_ids)
             )
             if survivor_extra_links:
                 warnings.append(_fusion_message(
@@ -1085,7 +1092,7 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 reasons = list(snapshot.fusion_blockers.get(redundant.id, ()))
                 if redundant.id == survivor.id:
                     reasons.append("same channel")
-                redundant_links = set(snapshot.links.get(redundant.id, ()))
+                redundant_links = effective_links(redundant.id)
                 if not redundant_links.issubset(expected_stream_ids):
                     extra = sorted(redundant_links - set(expected_stream_ids))
                     reasons.append(f"has stream associations outside this identity/quality plan: {extra}")
