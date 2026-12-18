@@ -451,7 +451,6 @@ def _claim_channels(pools, config, snapshot, state, warnings):
             channels_by_stream.setdefault(stream_id, []).append(channel_id)
     channel_by_uuid = {c.uuid: c for c in snapshot.channels.values()}
     claimed = set()
-    excluded_redundant_ids = set()
     principal_stream_sets = []
     reused_owned_channels = {}
     pools_by_owned_uuid = defaultdict(set)
@@ -478,13 +477,10 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                 for channel_id in channels_by_stream.get(stream.id, ()):
                     linked_channel = snapshot.channels[channel_id]
                     if (
-                        channel_id not in excluded_redundant_ids
-                        and (
-                            channel_id not in claimed
-                            or (
-                                config.grouping_mode == "epg_identity_name"
-                                and linked_channel.uuid in all_owned_uuids
-                            )
+                        channel_id not in claimed
+                        or (
+                            config.grouping_mode == "epg_identity_name"
+                            and linked_channel.uuid in all_owned_uuids
                         )
                     ):
                         linked.append(linked_channel)
@@ -543,9 +539,7 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                     )
             if channel is None:
                 channel = channel_by_uuid.get(state.uuid_for(pool.pool_id, key))
-                if channel is not None and (
-                    channel.id in claimed or channel.id in excluded_redundant_ids
-                ):
+                if channel is not None and channel.id in claimed:
                     channel = None
             if channel is None and target_id is not None:
                 if by_name is None:
@@ -569,7 +563,7 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                         c
                         for name in entry.name_keys
                         for c in by_name.get(name, [])
-                        if c.id not in claimed and c.id not in excluded_redundant_ids
+                        if c.id not in claimed
                     ),
                     None,
                 )
@@ -581,7 +575,6 @@ def _claim_channels(pools, config, snapshot, state, warnings):
                 redundant_ids = _redundant_subset_channels(
                     channel, entry, pools, snapshot, channels_by_stream,
                 )
-                excluded_redundant_ids.update(redundant_ids)
                 linked = [c for c in linked if c.id not in redundant_ids]
             if (
                 channel is None
@@ -814,6 +807,33 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             channel, identity, stream_association_proven=linked,
         ) == "equivalent"
 
+    def unowned_redundant_subset_ids(principal, entry, stream_ids, stream_identities):
+        """Return compatible, non-owned channels fully covered by the principal plan."""
+        if not config.allow_cross_group_merging or principal is None:
+            return set()
+        identity = entry.epg_identity or principal.epg_identity or principal.epg_tvg_identity
+        if (
+            identity is None
+            or principal.epg_conflict
+            or not channel_matches_identity(principal, identity, stream_ids, stream_identities)
+        ):
+            return set()
+        redundant = set()
+        for channel_id in channels_linking(stream_ids):
+            candidate = channels_by_id[channel_id]
+            links = effective_links(candidate.id)
+            if (
+                candidate.id != principal.id
+                and candidate.group_id in eligible_group_ids
+                and candidate.uuid not in all_owned_uuids
+                and not candidate.epg_conflict
+                and links
+                and links.issubset(stream_ids)
+                and channel_matches_identity(candidate, identity, stream_ids, stream_identities)
+            ):
+                redundant.add(candidate.id)
+        return redundant
+
     conflict_reports = {}
 
     def report_conflict(channel, group_name, identities, reason):
@@ -978,10 +998,15 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
             if not entry.epg_identity:
                 if config.allow_cross_group_merging and not entry.epg_conflict:
                     linked_ids = channels_linking(expected_stream_ids)
+                    ignored_redundant = unowned_redundant_subset_ids(
+                        pool.channels.get(key), entry, expected_stream_ids,
+                        stream_identities,
+                    )
                     candidates = [
                         channels_by_id[channel_id]
                         for channel_id in linked_ids
                         if channels_by_id[channel_id].group_id in eligible_group_ids
+                        and channel_id not in ignored_redundant
                     ]
                     if len(candidates) < 2:
                         continue
@@ -1098,9 +1123,14 @@ def _plan_fusions(pools, config, snapshot, state, warnings):
                 continue
             candidate_ids = set(channels_by_tvg_identity.get(entry.epg_identity, ()))
             candidate_ids.update(channels_linking(expected_stream_ids))
+            ignored_redundant = unowned_redundant_subset_ids(
+                pool.channels.get(key), entry, expected_stream_ids,
+                stream_identities,
+            )
             candidates = [
                 channels_by_id[channel_id]
                 for channel_id in candidate_ids
+                if channel_id not in ignored_redundant
                 if channels_by_id[channel_id].group_id in eligible_group_ids
                 and (
                     cross_group_epg_enabled
