@@ -987,7 +987,7 @@ def _locked_execute(settings, log, context, dry_run, triggered_by):
 
 class Plugin:
     name = "Automap Channelarr"
-    version = "0.4.3"
+    version = "0.4.2.1"
     description = (
         "Deterministic rule-based channel mapper: pools each M3U group's streams "
         "by normalized name and lays them out as channels from a configured "
