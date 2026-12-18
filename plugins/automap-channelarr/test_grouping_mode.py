@@ -1260,7 +1260,7 @@ class GroupingModeTests(unittest.TestCase):
             stream(3, "LaLigaTV235HD"),
         ], True)
         self.assertEqual([entry.key for entry in entries], ["laligatv", "laligatv235"])
-        self.assertEqual([item.id for item in entries[1].streams], [3, 2])
+        self.assertEqual([item.id for item in entries[1].streams], [2, 3])
 
     def test_name_only_mode_groups_spaced_fhd_and_fps_with_base_name(self):
         entries = grouped([
@@ -1307,7 +1307,7 @@ class GroupingModeTests(unittest.TestCase):
             stream(6, "M+ LaLigaTV 3"),
         ], True)
         self.assertEqual([entry.key for entry in entries], ["mlaligatv", "mlaligatv2", "mlaligatv3"])
-        self.assertEqual([item.id for item in entries[0].streams], [3, 1, 2])
+        self.assertEqual([item.id for item in entries[0].streams], [1, 2, 3])
         self.assertEqual([item.id for item in entries[1].streams], [4, 5])
 
     def test_name_only_mode_strips_marker_before_separated_channel_number(self):
@@ -1325,7 +1325,7 @@ class GroupingModeTests(unittest.TestCase):
             [entry.key for entry in entries],
             ["laligatv", "laligatv235", "laligatvhd235"],
         )
-        self.assertEqual([item.id for item in entries[1].streams], [7, 6, 3, 8, 2, 4])
+        self.assertEqual([item.id for item in entries[1].streams], [2, 3, 4, 6, 7, 8])
 
     def test_name_only_mode_keeps_marker_like_real_text(self):
         entries = grouped([

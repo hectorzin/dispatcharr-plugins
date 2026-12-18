@@ -87,8 +87,30 @@ _TVG_ID_PLACEHOLDERS = frozenset((
     "0", "default", "ext", "generic", "n/a", "na", "none", "null",
     "undefined", "unknown",
 ))
-# Quality matching is deliberately separate from name-cleaning tokens so new
-# resolution labels do not change normalization, EPG identity, or grouping.
+# Original official 0.4.2 quality markers and expression are retained for the
+# default, non-diversified ordering path.
+_OFFICIAL_QUALITY_RANKS = {
+    "4k": 50,
+    "uhd": 50,
+    "2160p": 50,
+    "fhd": 40,
+    "1080p": 40,
+    "1080i": 40,
+    "hd": 30,
+    "720p": 30,
+    "sd": 10,
+    "576p": 10,
+    "576i": 10,
+    "480p": 10,
+    "480i": 10,
+}
+_OFFICIAL_QUALITY_RES = [
+    (re.compile(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", re.IGNORECASE), rank)
+    for token, rank in _OFFICIAL_QUALITY_RANKS.items()
+]
+
+# Extended quality matching is separate from name-cleaning tokens so these
+# labels do not change normalization, EPG identity, or grouping.
 _QUALITY_ALTERNATIVES = "|".join(
     r"[\s._:/-]+".join(re.escape(part) for part in token.split())
     for token in sorted(QUALITY_RANKS, key=len, reverse=True)
@@ -276,11 +298,11 @@ def _strip_country_markers(name):
     return name
 
 
-def order_streams(streams, cap_rank, diversify=True):
+def order_streams(streams, cap_rank, diversify=False):
     """Order by quality and optionally round-robin distinct active sources."""
     by_quality = defaultdict(list)
     for stream in streams:
-        by_quality[detect_quality(stream.name)].append(stream)
+        by_quality[detect_quality(stream.name, extended=diversify)].append(stream)
 
     if not diversify:
         ranked = [
@@ -365,8 +387,16 @@ def name_matches(name, fragments):
     return any(fragment in lowered for fragment in fragments)
 
 
-def detect_quality(name):
+def detect_quality(name, extended=False):
     """Highest quality rank found in the raw name, or the unmarked rank."""
+    if not extended:
+        best = None
+        for pattern, rank in _OFFICIAL_QUALITY_RES:
+            if pattern.search(name):
+                if best is None or rank > best:
+                    best = rank
+        return best if best is not None else UNMARKED_RANK
+
     best = None
     for match in _QUALITY_TOKEN_RE.finditer(name):
         rank = _quality_token_rank(match.group(0))

@@ -1039,7 +1039,7 @@ def _locked_execute(settings, log, context, dry_run, triggered_by):
 
 class Plugin:
     name = "Automap Channelarr"
-    version = "0.4.2.0.2"
+    version = "0.4.2.0.3"
     description = (
         "Deterministic rule-based channel mapper: pools each M3U group's streams "
         "by normalized name and lays them out as channels from a configured "
@@ -1127,7 +1127,7 @@ class Plugin:
             "id": "diversify_failover_sources",
             "label": "Diversify failover stream sources",
             "type": "boolean",
-            "default": True,
+            "default": False,
             "help_text": (
                 "Prioritize different stream sources within each quality level "
                 "to avoid consecutive retries against the same source across "
