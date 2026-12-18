@@ -4,7 +4,7 @@ and Entry types shared with events.py. No Django imports."""
 from __future__ import annotations
 
 import re
-from collections import defaultdict, deque
+from collections import defaultdict
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
@@ -316,23 +316,37 @@ def order_streams(streams, cap_rank, diversify=False):
         return tuple(stream for stream, _rank in apply_quality_cap(ranked, cap_rank))
 
     ranked = []
-    for quality in sorted(by_quality, reverse=True):
-        for enabled in (True, False):
-            groups = defaultdict(deque)
-            for stream in sorted(
-                (item for item in by_quality[quality] if item.account_enabled is enabled),
-                key=lambda item: (item.m3u_account_id or 0, item.id),
-            ):
+    for enabled in (True, False):
+        groups = defaultdict(list)
+        for quality in sorted(by_quality, reverse=True):
+            for stream in by_quality[quality]:
+                if stream.account_enabled is not enabled:
+                    continue
                 identity = stream.source_identity
                 # Missing/uncertain identity must never accidentally collapse
                 # streams into one source bucket.
                 key = identity if identity is not None else ("unknown", stream.id)
-                groups[key].append(stream)
-            while groups:
-                for key in tuple(groups):
-                    ranked.append((groups[key].popleft(), quality))
-                    if not groups[key]:
-                        del groups[key]
+                groups[key].append((stream, quality))
+
+        for source_streams in groups.values():
+            source_streams.sort(key=lambda item: (
+                -item[1], item[0].m3u_account_id or 0, item[0].id,
+            ))
+
+        round_index = 0
+        while True:
+            selected = [
+                source_streams[round_index]
+                for source_streams in groups.values()
+                if round_index < len(source_streams)
+            ]
+            if not selected:
+                break
+            selected.sort(key=lambda item: (
+                -item[1], item[0].m3u_account_id or 0, item[0].id,
+            ))
+            ranked.extend(selected)
+            round_index += 1
 
     return tuple(stream for stream, _rank in apply_quality_cap(ranked, cap_rank))
 
