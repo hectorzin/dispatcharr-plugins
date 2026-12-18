@@ -20,6 +20,7 @@ a configurable number of hours after they start.
 import fcntl
 import logging
 import os
+import concurrent.futures
 from dataclasses import replace
 from datetime import datetime, timezone as dt_timezone
 
@@ -29,7 +30,8 @@ from .epg_equivalence import (
     is_schedule_identity,
 )
 from .names import (
-    StreamInfo, clean_display_name, normalize_name_only_key, valid_tvg_id,
+    StreamInfo, clean_display_name, normalize_name_only_key, source_identity,
+    valid_tvg_id,
 )
 from .planner import (
     ChannelInfo,
@@ -153,6 +155,14 @@ def _execute(settings, log, context, dry_run, triggered_by):
 
 def _read_snapshot(config):
     """Every database fact the planner needs, read once."""
+    resolver_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    try:
+        return _read_snapshot_with_resolver(config, resolver_pool)
+    finally:
+        resolver_pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _read_snapshot_with_resolver(config, resolver_pool):
     from apps.channels.models import (
         Channel,
         ChannelGroup,
@@ -161,6 +171,29 @@ def _read_snapshot(config):
         Stream,
     )
     rules = config.rules + config.event_rules
+    resolved_hosts = {}
+    resolver_futures = {}
+
+    def resolve_host(hostname):
+        """Resolve once per hostname per run, with a bounded wait."""
+        if hostname not in resolved_hosts:
+            future = resolver_futures.get(hostname)
+            if future is None:
+                # Bound queued work as well as running DNS calls. When every
+                # worker is busy, use the hostname fallback for new hosts.
+                active = sum(not item.done() for item in resolver_futures.values())
+                if active >= 4:
+                    resolved_hosts[hostname] = None
+                    return None
+                future = resolver_pool.submit(_resolve_ipv4, hostname)
+                resolver_futures[hostname] = future
+            try:
+                resolved_hosts[hostname] = future.result(timeout=0.5)
+            except (concurrent.futures.TimeoutError, OSError):
+                future.cancel()
+                resolved_hosts[hostname] = None
+        return resolved_hosts[hostname]
+
     names = {group for rule in rules for _account, group in rule.groups}
     names |= {rule.target for rule in rules if rule.target}
     group_ids = dict(ChannelGroup.objects.filter(name__in=names).values_list("name", "id"))
@@ -192,8 +225,13 @@ def _read_snapshot(config):
             if clash.exists():
                 clashes.add((account, group))
             stream_rows = list(qs.order_by("id").values(
-                    "id", "name", "tvg_id", "m3u_account_id", "logo_url"
+                    "id", "name", "tvg_id", "m3u_account_id", "logo_url",
+                    "url", "stream_id"
                 ))
+            for row in stream_rows:
+                row["source_identity"] = source_identity(
+                    row.pop("url", None), row.pop("stream_id", None), resolve_host,
+                )
             streams[(account, group)] = stream_rows
 
     channel_rows = list(Channel.objects.values(
@@ -376,6 +414,11 @@ def _read_snapshot(config):
         fusion_blockers=_fusion_blockers(Channel, tuple(channels)),
         profile_memberships=_profile_memberships(tuple(channels)),
     )
+
+
+def _resolve_ipv4(hostname):
+    import socket
+    return socket.gethostbyname(hostname)
 
 
 def _schedule_identity_candidates(
@@ -944,7 +987,7 @@ def _locked_execute(settings, log, context, dry_run, triggered_by):
 
 class Plugin:
     name = "Automap Channelarr"
-    version = "0.4.2"
+    version = "0.4.3"
     description = (
         "Deterministic rule-based channel mapper: pools each M3U group's streams "
         "by normalized name and lays them out as channels from a configured "

@@ -4,10 +4,12 @@ and Entry types shared with events.py. No Django imports."""
 from __future__ import annotations
 
 import re
+from collections import defaultdict, deque
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from .config import EXTRA_STRIP, QUALITY_RANKS, UNMARKED_RANK
 
@@ -21,6 +23,7 @@ class StreamInfo:
     m3u_account_id: int | None = None
     logo_url: str | None = None
     epg_identity: object | None = None
+    source_identity: object | None = None
 
 
 @dataclass(frozen=True)
@@ -239,13 +242,69 @@ def _strip_country_markers(name):
 
 
 def order_streams(streams, cap_rank):
-    """Failover order: quality rank, then account, then stream id; then the
-    quality cap."""
-    ranked = sorted(
-        ((stream, detect_quality(stream.name)) for stream in streams),
-        key=lambda sr: (-sr[1], sr[0].m3u_account_id or 0, sr[0].id),
-    )
+    """Failover order: quality, then round-robin distinct sources, then
+    account and stream id; apply the quality cap after ranking."""
+    by_quality = defaultdict(list)
+    for stream in streams:
+        by_quality[detect_quality(stream.name)].append(stream)
+
+    ranked = []
+    for quality in sorted(by_quality, reverse=True):
+        groups = defaultdict(deque)
+        for stream in sorted(
+            by_quality[quality],
+            key=lambda item: (item.m3u_account_id or 0, item.id),
+        ):
+            identity = stream.source_identity
+            # Missing/uncertain identity must never accidentally collapse
+            # streams into one source bucket.
+            key = identity if identity is not None else ("unknown", stream.id)
+            groups[key].append(stream)
+        while groups:
+            for key in tuple(groups):
+                ranked.append((groups[key].popleft(), quality))
+                if not groups[key]:
+                    del groups[key]
+
     return tuple(stream for stream, _rank in apply_quality_cap(ranked, cap_rank))
+
+
+def source_identity(url, original_stream_id, resolve_host):
+    """Build a credential-independent source key. resolve_host is a per-run
+    cached resolver supplied by the plugin snapshot reader."""
+    try:
+        parsed = urlsplit(url or "")
+        original_stream_id = _original_stream_id(
+            original_stream_id, parsed.path,
+        )
+        if original_stream_id is None:
+            return None
+        hostname = (parsed.hostname or "").rstrip(".").casefold()
+        if not hostname:
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        if port is None:
+            port = 443 if parsed.scheme.casefold() == "https" else 80
+        ip = resolve_host(hostname)
+        host_key = ("ip", ip) if ip else ("host", hostname)
+        return host_key, port, original_stream_id
+    except (TypeError, ValueError):
+        return None
+
+
+def _original_stream_id(value, path):
+    """Prefer the provider ID; otherwise accept only a terminal media ID."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return str(value)
+    if isinstance(value, str) and value.strip().isdigit() and int(value.strip()) > 0:
+        return str(int(value.strip()))
+    match = re.search(r"(?:^|/)([0-9]+)\.(?:ts|m3u8)$", path or "", re.IGNORECASE)
+    if match and int(match.group(1)) > 0:
+        return str(int(match.group(1)))
+    return None
 
 
 def name_matches(name, fragments):
